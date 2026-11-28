@@ -1,0 +1,35 @@
+id: 00_spotify_full_pipeline
+namespace: company.team
+description: End-to-end orchestration pipeline for Spotify Data Lake ingestion, PySpark processing, BigQuery Data Marts, and BI correlation visualization.
+
+inputs:
+  - id: run_ingestion
+    type: BOOLEAN
+    defaults: false
+    description: Toggle whether to re-run the initial raw data ingestion into GCS (Flow 01).
+
+tasks:
+  - id: check_ingestion_step
+    type: io.kestra.plugin.core.flow.If
+    condition: "{{ inputs.run_ingestion == true }}"
+    then:
+      - id: trigger_01_ingestion
+        type: io.kestra.plugin.core.flow.Subflow
+        namespace: company.team
+        flowId: 01_spotify_ingest_gcs
+        wait: true
+        transmitFailed: true
+
+  - id: trigger_02_pyspark_processing
+    type: io.kestra.plugin.core.flow.Subflow
+    namespace: company.team
+    flowId: 02_spotify_process_gcs
+    wait: true
+    transmitFailed: true
+
+  - id: trigger_03_bigquery_marts
+    type: io.kestra.plugin.core.flow.Subflow
+    namespace: company.team
+    flowId: 03_spotify_bigquery_marts
+    wait: true
+    transmitFailed: true

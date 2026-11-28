@@ -5,7 +5,7 @@ description: Download latest MetaBrainz fullexport dumps and load relational sta
 inputs:
   - id: dump_tag
     type: STRING
-    defaults: ""
+    required: false
     description: Optional MetaBrainz fullexport folder tag (e.g. 20261125-001614). Leave empty for LATEST.
 
   - id: skip_download
@@ -24,6 +24,8 @@ tasks:
     containerImage: python:3.12-bookworm
     env:
       MB_DOWNLOAD_DIR: "/app/data/musicbrainz_dumps"
+      MB_DUMP_TAG: "{{ inputs.dump_tag ?? '' }}"
+      MB_SKIP_DOWNLOAD: "{{ inputs.skip_download }}"
       MB_POSTGRES_HOST: "{{ kv('MB_POSTGRES_HOST', errorOnMissing=false) ?? 'host.docker.internal' }}"
       MB_POSTGRES_PORT: "{{ kv('MB_POSTGRES_PORT', errorOnMissing=false) ?? '5433' }}"
       MB_POSTGRES_DB: "{{ kv('MB_POSTGRES_DB', errorOnMissing=false) ?? 'musicbrainz_db' }}"
@@ -31,7 +33,4 @@ tasks:
       MB_POSTGRES_PASSWORD: "{{ kv('MB_POSTGRES_PASSWORD', errorOnMissing=false) ?? 'musicbrainz' }}"
     commands:
       - pip install "psycopg[binary]"
-      - >
-        python /app/scripts/ingest_musicbrainz_staging.py
-        {{ inputs.dump_tag != '' ? '--dump-tag ' + inputs.dump_tag : '' }}
-        {{ inputs.skip_download ? '--skip-download' : '' }}
+      - python /app/scripts/ingest_musicbrainz_staging.py

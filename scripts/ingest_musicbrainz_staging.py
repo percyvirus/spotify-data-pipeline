@@ -126,7 +126,6 @@ CREATE UNLOGGED TABLE isrc (
     id INTEGER NOT NULL,
     recording INTEGER NOT NULL,
     isrc CHAR(12) NOT NULL,
-    source SMALLINT,
     edits_pending INTEGER NOT NULL DEFAULT 0,
     created TIMESTAMPTZ
 );
@@ -152,7 +151,6 @@ CREATE UNLOGGED TABLE iswc (
     id INTEGER NOT NULL,
     work INTEGER NOT NULL,
     iswc CHARACTER(15),
-    source SMALLINT,
     edits_pending INTEGER NOT NULL DEFAULT 0,
     created TIMESTAMPTZ
 );
@@ -169,12 +167,11 @@ CREATE UNLOGGED TABLE link_type (
     link_phrase VARCHAR(255) NOT NULL,
     reverse_link_phrase VARCHAR(255) NOT NULL,
     long_link_phrase VARCHAR(255) NOT NULL,
-    priority INTEGER NOT NULL DEFAULT 0,
     last_updated TIMESTAMPTZ,
     is_deprecated BOOLEAN NOT NULL DEFAULT FALSE,
     has_dates BOOLEAN NOT NULL DEFAULT TRUE,
-    entity0_cardinality INTEGER NOT NULL DEFAULT 0,
-    entity1_cardinality INTEGER NOT NULL DEFAULT 0
+    entity0_cardinality SMALLINT NOT NULL DEFAULT 0,
+    entity1_cardinality SMALLINT NOT NULL DEFAULT 0
 );
 
 CREATE UNLOGGED TABLE link_attribute_type (
@@ -419,6 +416,7 @@ def stream_tar_to_postgres(tar_path: str, target_tables: set[str], conn: psycopg
 
 
 def parse_args():
+    skip_default = os.getenv("MB_SKIP_DOWNLOAD", "false").strip().lower() in ("1", "true", "yes")
     parser = argparse.ArgumentParser(description="Download and load MusicBrainz relational staging database")
     parser.add_argument(
         "--dump-tag",
@@ -429,7 +427,7 @@ def parse_args():
     parser.add_argument(
         "--skip-download",
         action="store_true",
-        default=False,
+        default=skip_default,
         help="Skip downloading and use existing tar.bz2 archives in MB_DOWNLOAD_DIR",
     )
     return parser.parse_args()

@@ -101,6 +101,7 @@ services:
       - ./kestra/flows:/app/flows
       - ${HOME}/.config/gcloud:/root/.config/gcloud:ro
     environment:
+      JAVA_OPTS: "-Xms512m -Xmx2g"
       ENV_PROJECT_DIR: ${PWD}
       ENV_KAGGLE_API_TOKEN: ${KAGGLE_API_TOKEN}
       ENV_GCLOUD_DIR: ${HOME}/.config/gcloud
