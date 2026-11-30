@@ -1,8 +1,8 @@
 # 🎵 Spotify Metadata Data Pipeline (End-to-End Data Engineering)
 
-An end-to-end, containerized **Data Engineering** pipeline designed to ingest, process, model, and analyze the complete **Spotify Metadata Archive** (~256M tracks, 15.43M artists, 58.6M albums, and 1.7B playlist-track records).
+An end-to-end, containerized **Data Engineering** pipeline designed to ingest, process, model, enrich, and analyze the complete **Spotify Metadata Archive** (~256M tracks, 15.43M artists, 58.6M albums, and 1.7B playlist-track records) combined with relational **MusicBrainz** metadata (41.1M recordings, 6.7M ISRCs, 2.9M works, and 541K ISWCs).
 
-The architecture supports a **dual-track workflow**—a lightweight **Local Development Track** (PostgreSQL + curated dev subset) and a **Cloud Production Track** (GCS + BigQuery)—fully orchestrated with **Kestra**, provisioned via **Terraform**, processed at scale with **Apache Spark (PySpark)**, and modeled for Business Intelligence replication.
+The architecture supports a **multi-track workflow**—a **Local / Edge Track** (PostgreSQL 18 + `pgvector`), a **Cloud Production Track** (GCS + BigQuery), and a **MusicBrainz Cross-Database Enrichment Track** (`mb.*` schema resolving recordings, musical works, cover/live flags, ISWCs, and studio/work credits)—fully orchestrated with **Kestra**, provisioned via **Terraform**, and processed at scale with **Apache Spark (PySpark)** and streaming `psycopg` pipelines.
 
 ---
 
@@ -20,23 +20,23 @@ The architecture supports a **dual-track workflow**—a lightweight **Local Deve
                            └──────────┬────────────────────┬──────────┘
                                       │                    │
            ┌──────────────────────────┘                    └────────────────────────────┐
-           ▼ (Local Dev Track: Flow 02 Local)                                           ▼ (Cloud Prod Track: Flow 02 GCS)
+           ▼ (Local / Edge Track: Flow 02 Local / Jetson)                               ▼ (Cloud Prod Track: Flow 02 GCS)
     ┌─────────────────────────────────────────┐                             ┌───────────────────────────────────────────┐
-    │   PySpark (Curated Dev Dataset Subset)  │                             │   PySpark 3.5.3 + Hadoop GCS Connector    │
+    │   PySpark (Subset or Full 256M Catalog) │                             │   PySpark 3.5.3 + Hadoop GCS Connector    │
     └────────────────────┬────────────────────┘                             └─────────────────────┬─────────────────────┘
                          ▼                                                                        ▼
     ┌─────────────────────────────────────────┐                             ┌───────────────────────────────────────────┐
-    │  PostgreSQL 18 (Indexed Star Schema)    │                             │  Google BigQuery: spotify_data_raw        │
+    │  PostgreSQL 18: spotify_db (public.*)   │                             │  Google BigQuery: spotify_data_raw        │
     │  • 15 Normalized Tables + PKs & Indexes │                             │  • 15 Star Schema Tables (Full Catalog)   │
-    └─────────────────────────────────────────┘                             └─────────────────────┬─────────────────────┘
-                                                                                                  │
-                                                                            (Flow 03: Parallel BigQuery SQL + Matplotlib)
-                                                                                                  ▼
-                                                                            ┌───────────────────────────────────────────┐
-                                                                            │  Google BigQuery: spotify_data_marts      │
-                                                                            │  • 13 Pre-aggregated Analytical Marts     │
-                                                                            └─────────────────────┬─────────────────────┘
-                                                                                                  │
+    └────────────────────┬────────────────────┘                             └─────────────────────┬─────────────────────┘
+                         ▲                                                                        │
+                         │ (Flow 06: Streaming ISRC Cross-DB Join)                                │ (Flow 03: BigQuery SQL)
+    ┌────────────────────┴────────────────────┐                                                   ▼
+    │  PostgreSQL 18: musicbrainz_db          │                             ┌───────────────────────────────────────────┐
+    │  • Flow 05: MusicBrainz Staging Dump    │                             │  Google BigQuery: spotify_data_marts      │
+    │  • Enriches mb.* (16.84M Tracks, 1.17M  │                             │  • 13 Pre-aggregated Analytical Marts     │
+    │    Works, 783K Covers, 6.5M Credits)    │                             └─────────────────────┬─────────────────────┘
+    └─────────────────────────────────────────┘                                                   │
                                                                                                   ▼
                                                                             ┌───────────────────────────────────────────┐
                                                                             │  Looker Studio BI & 9x9 Audio Heatmap     │
@@ -46,13 +46,12 @@ The architecture supports a **dual-track workflow**—a lightweight **Local Deve
 
 ## 🛠️ Tech Stack & Infrastructure
 
-* **Orchestration:** [Kestra v1.1](https://kestra.io/) (Dockerized standalone server with PostgreSQL 18 backend & Docker task runner).
-* **Infrastructure as Code (IaC):** [Terraform](https://www.terraform.io/) (GCP Storage Bucket with lifecycle policies, BigQuery datasets, and Service Account impersonation).
-* **Distributed Processing:** [Apache Spark / PySpark 3.5.3](https://spark.apache.org/) with Google Hadoop GCS Connector (`2.2.5`) and Spark BigQuery Connector (`0.35.0`).
-* **Cloud Data Platform:** Google Cloud Storage (Data Lake) & Google BigQuery (Data Warehouse & Analytical Marts, `EU` multi-region).
-* **Local Dev Environment:** PostgreSQL 18, pgAdmin 4, and a referentially intact developer dataset subset published on Kaggle.
-* **Visualization & Analytics:** Looker Studio & Python (`Matplotlib`, `NumPy`, `Pandas`) for 2D log-density correlation matrices.
-- **Local & Edge Data Warehouse:** PostgreSQL 18 with [`pgvector`](https://github.com/pgvector/pgvector) (`pgvector/pgvector:pg18`), pgAdmin 4, hybrid NVMe/HDD `TABLESPACE` partitioning, and a referentially intact developer dataset subset published on Kaggle.
+- **Orchestration:** [Kestra v1.1](https://kestra.io/) (Dockerized standalone server with PostgreSQL 18 backend & Docker task runner).
+- **Infrastructure as Code (IaC):** [Terraform](https://www.terraform.io/) (GCP Storage Bucket with lifecycle policies, BigQuery datasets, and Service Account impersonation).
+- **Distributed & Streaming Processing:** [Apache Spark / PySpark 3.5.3](https://spark.apache.org/) (Hadoop GCS `2.2.5` & BigQuery `0.35.0` connectors) + Python `psycopg` v3 server-side cursor streaming (`COPY FROM STDIN`).
+- **Cloud Data Platform:** Google Cloud Storage (Data Lake) & Google BigQuery (Data Warehouse & Analytical Marts, `EU` multi-region).
+- **Local & Edge Data Warehouse:** PostgreSQL 18 with [`pgvector`](https://github.com/pgvector/pgvector) (`pgvector/pgvector:pg18`), dedicated `musicbrainz_db` staging service (`postgres:18`), pgAdmin 4, optional hybrid NVMe/HDD `TABLESPACE` partitioning (`docker-compose.jetson.yml`), and a referentially intact developer dataset subset published on Kaggle.
+- **Visualization & Analytics:** Looker Studio & Python (`Matplotlib`, `NumPy`, `Pandas`) for 2D log-density correlation matrices.
 
 ---
 
@@ -69,7 +68,9 @@ The architecture supports a **dual-track workflow**—a lightweight **Local Deve
     │       ├── main_company.team.02_spotify_process_gcs.yaml    # Cloud Prod PySpark ETL -> BigQuery Raw (Full 256M catalog)
     │       ├── main_company.team.02_spotify_process_jetson.yaml # Edge/Jetson PySpark ETL -> Hybrid NVMe/HDD PostgreSQL
     │       ├── main_company.team.03_spotify_bigquery_marts.yaml # Parallel BigQuery Analytical Marts + 9x9 Heatmap
-    │       └── main_company.team.04_spotify_full_pipeline.yaml  # End-to-End Master Orchestrator (Subflow chaining)
+    │       ├── main_company.team.04_spotify_full_pipeline.yaml  # End-to-End Master Orchestrator (Subflow chaining)
+    │       ├── main_company.team.05_musicbrainz_staging.yaml    # MusicBrainz official dump loader -> musicbrainz_db
+    │       └── main_company.team.06_musicbrainz_enrichment.yaml # Cross-DB ISRC & Work/Recording enrichment -> spotify_db (mb.*)
     ├── scripts/
     │   ├── lib/
     │   │   └── gcs-connector-hadoop3-2.2.5.jar                  # Official Google Cloud Storage connector for Hadoop 3
@@ -78,26 +79,40 @@ The architecture supports a **dual-track workflow**—a lightweight **Local Deve
     │   ├── process_data_local.py                                # Local PySpark Star Schema loader (PostgreSQL)
     │   ├── process_data_jetson.py                               # Memory-tuned full-catalog loader (PostgreSQL on Edge/Jetson)
     │   ├── process_data_gcs.py                                  # Distributed PySpark Star Schema loader (BigQuery)
+    │   ├── ingest_musicbrainz_staging.py                        # Streams & indexes 21 core MusicBrainz tables into staging DB
+    │   ├── enrich_spotify_from_musicbrainz.py                   # Streaming cross-DB enrichment (ISRCs, Works, Covers, Credits)
     │   └── plot_audio_correlations.py                           # 9x9 2D Log-Density & Histogram matrix generator
     ├── terraform/
     │   ├── main.tf                                              # GCS Data Lake & BigQuery dataset provisioning
     │   └── variables.tf                                         # Configurable GCP project, bucket, and region variables
-    ├── docker-compose.yml                                       # Kestra, PostgreSQL 18, and pgAdmin stack
+    ├── docker-compose.yml                                       # Portable Kestra, spotify_db, musicbrainz_db & pgAdmin stack
+    ├── docker-compose.jetson.yml                                # Optional Jetson Orin Nano HDD tablespace bind-mount override
+    ├── .env.example                                             # Environment variable template
     └── README.md
 
 ---
 
 ## 🗄️ Data Modeling
 
-### 1. Raw Warehouse Layer (`spotify_data_raw`)
+### 1. Core Spotify Warehouse Layer (`public.*` / `spotify_data_raw`)
 Raw Parquet and JSON files are transformed via PySpark into a **15-table Star Schema** using deterministic MD5-based UUIDs derived from source `rowid` keys to guarantee cross-table referential integrity:
 
-* **Dimensions (6):** `dim_tracks`, `dim_albums`, `dim_artists`, `dim_playlists`, `dim_markets`, `dim_artist_redirects`
-* **Facts (3):** `fact_track_audio_features`, `fact_track_files`, `fact_playlist_tracks`
-* **Bridges (3):** `bridge_track_artists`, `bridge_artist_albums`, `bridge_artist_genres`
-* **Satellites (3):** `sat_artist_images`, `sat_album_images`, `sat_playlist_images`
+- **Dimensions (6):** `dim_tracks`, `dim_albums`, `dim_artists`, `dim_playlists`, `dim_markets`, `dim_artist_redirects`
+- **Facts (3):** `fact_track_audio_features`, `fact_track_files`, `fact_playlist_tracks`
+- **Bridges (3):** `bridge_track_artists`, `bridge_artist_albums`, `bridge_artist_genres`
+- **Satellites (3):** `sat_artist_images`, `sat_album_images`, `sat_playlist_images`
 
-### 2. Analytical Marts Layer (`spotify_data_marts`)
+### 2. MusicBrainz Enrichment Layer (`mb.*` in `spotify_db`)
+Resolved via exact 12-character ISRC matching between `public.dim_tracks` and `musicbrainz_db` (enriching **16.84M unique Spotify tracks**, **5.61M recordings**, and **1.17M musical works** across the full catalog):
+
+- **`mb.sat_track_musicbrainz` (19.39M rows):** 1:N bridge resolving `track_id` to `recording_mbid` and `work_mbid` (preserving medleys/multi-work recordings), release years (`link_begin_year`), and relationship flags (`is_cover`, `is_live`, `is_partial`, `is_instrumental`, `is_medley`, `is_karaoke`, `is_demo`, `is_acappella`).
+- **`mb.bridge_recording_artists`:** Canonical credited recording artists (`artist_mbid`, `position`, `join_phrase`, `artist_type`, `artist_area`).
+- **`mb.bridge_recording_credits` (6.53M rows):** Studio, engineering, vocal, and instrument credits (`producer`, `mix`, `mastering`, `recording`, `instrument`, `vocal`, etc.) with instrument/role attribute arrays.
+- **`mb.bridge_work_creators` (2.20M rows):** Intellectual work authors (`composer`, `lyricist`, `writer`, `arranger`, `translator`) with relationship qualifiers.
+- **`mb.sat_work_iswc` & `mb.sat_work_languages`:** 1:N tables storing all ISWC codes and ISO-639 languages linked to matched musical works.
+- **`mb.v_spotify_covers_and_originals`:** Analytical view grouping original recordings and cover versions by `work_mbid` across the Spotify catalog.
+
+### 3. Cloud Analytical Marts Layer (`spotify_data_marts`)
 Orchestrated in parallel by Kestra (`03_spotify_bigquery_marts`), these 13 pre-aggregated tables power sub-second BI dashboards and replicate the statistical findings of the original Spotify archive study:
 
 | Mart Table | Analytical Purpose & BI Visualization |
@@ -126,61 +141,73 @@ Orchestrated in parallel by Kestra (`03_spotify_bigquery_marts`), these 13 pre-a
 
 Processing the full 256M-track dataset requires substantial compute and storage. To make local development and testing accessible, **`scripts/create_dev_dataset.py`** extracts a **referentially intact subset** filtering tracks with `popularity >= 30` and top 50,000 playlists, cascading joins across all 15 dimension, fact, bridge, and satellite tables into clean single-file `.parquet` outputs.
 
-* **Kaggle Dev Dataset:** *(https://www.kaggle.com/datasets/percyvirus/annas-archive-spotify-2025-07-metadata-subset/data)*
+- **Kaggle Dev Dataset:** *(https://www.kaggle.com/datasets/percyvirus/annas-archive-spotify-2025-07-metadata-subset/data)*
 
 ---
 
 ## 🧩 Engineering Challenges & Solutions
 
 1. **PySpark 4.0 / Hadoop 3.4 Compatibility (`NumberFormatException: "64m"`):**
-   * *Challenge:* Modern PySpark builds ship with Hadoop 3.4+, whose `core-default.xml` introduces string unit suffixes (`"64m"`) that break older GCS connectors (`gcs-connector-hadoop3-2.2.5.jar`).
-   * *Solution:* Pinned `pyspark==3.5.3` inside the Kestra Docker runner and explicitly initialized the Hadoop filesystem layer via `SparkConf` and `SparkContext`.
+   - *Challenge:* Modern PySpark builds ship with Hadoop 3.4+, whose `core-default.xml` introduces string unit suffixes (`"64m"`) that break older GCS connectors (`gcs-connector-hadoop3-2.2.5.jar`).
+   - *Solution:* Pinned `pyspark==3.5.3` inside the Kestra Docker runner and explicitly initialized the Hadoop filesystem layer via `SparkConf` and `SparkContext`.
 2. **Keyless GCP Authentication (`constraints/iam.disableServiceAccountKeyCreation`):**
-   * *Challenge:* Organization security policies blocked exporting static Service Account JSON keys, while Hadoop 2.2.5 did not natively support ADC service account impersonation.
-   * *Solution:* Configured user Application Default Credentials (`gcloud auth application-default login`), mounted `~/.config/gcloud` read-only into Kestra's Docker containers, and explicitly injected `project` and `parentProject` options into the Spark BigQuery connector.
+   - *Challenge:* Organization security policies blocked exporting static Service Account JSON keys, while Hadoop 2.2.5 did not natively support ADC service account impersonation.
+   - *Solution:* Configured user Application Default Credentials (`gcloud auth application-default login`), mounted `~/.config/gcloud` read-only into Kestra's Docker containers, and explicitly injected `project` and `parentProject` options into the Spark BigQuery connector.
 3. **Container Memory Tuning at Scale (OOM Prevention):**
-   * *Challenge:* Running `local[*]` caused Docker Desktop's OOM killer to terminate the JVM during massive `.dropDuplicates()` shuffles on `dim_albums` and `fact_track_files`.
-   * *Solution:* Constrained concurrency to `local[2]`, calibrated `spark.driver.memory` to `8g` with `spark.memory.fraction=0.6`, and tuned shuffle partitions (`64`), completing the full 256M-row ingestion cleanly.
+   - *Challenge:* Running `local[*]` caused Docker Desktop's OOM killer to terminate the JVM during massive `.dropDuplicates()` shuffles on `dim_albums` and `fact_track_files`.
+   - *Solution:* Constrained concurrency to `local[2]`, calibrated `spark.driver.memory` to `8g` with `spark.memory.fraction=0.6`, and tuned shuffle partitions (`64`), completing the full 256M-row ingestion cleanly.
 4. **BigQuery Partitioning Limits:**
-   * *Challenge:* Daily partitioning on historical album release dates (`1900–2026`) exceeded BigQuery's hard ceiling of 4,000 partitions per table.
-   * *Solution:* Adopted annual truncation (`DATE_TRUNC(..., YEAR)`) and pre-aggregated analytical marts in `spotify_data_marts`.
+   - *Challenge:* Daily partitioning on historical album release dates (`1900–2026`) exceeded BigQuery's hard ceiling of 4,000 partitions per table.
+   - *Solution:* Adopted annual truncation (`DATE_TRUNC(..., YEAR)`) and pre-aggregated analytical marts in `spotify_data_marts`.
 5. **Full-Catalog Edge Deployment on 8 GB Unified-RAM Hardware (NVIDIA Jetson Orin Nano):**
    - *Challenge:* Ingesting and indexing 326+ GB of core catalog data (excluding 1.7B playlist rows) on an ARM64 edge device with 8 GB shared RAM and a 456 GB NVMe caused Linux OOM kills during wide JDBC writes (`dim_albums`) and risked NVMe exhaustion during B-tree index creation.
-   - *Solution:* Tuned PySpark for low-memory execution (`spark.driver.memory=2048m`, `coalesce(1)`, `batchsize=10000`, `-XX:+UseG1GC`), explicitly stopped the JVM prior to DDL execution, and architected a PostgreSQL `TABLESPACE` split (`pg_default` on NVMe for low-latency track/ISRC/vector lookups; `hdd_space` on an `ext4` external HDD for secondary album, image, and file metadata).
+   - *Solution:* Tuned PySpark for low-memory execution (`spark.driver.memory=2048m`, `coalesce(1)`, `batchsize=10000`, `-XX:+UseG1GC`), explicitly stopped the JVM prior to DDL execution, and architected a PostgreSQL `TABLESPACE` split (`pg_default` on NVMe for low-latency track/ISRC/vector lookups; `hdd_space` on an `ext4` external HDD via `docker-compose.jetson.yml` for secondary album, image, and MusicBrainz enrichment metadata).
+6. **Cross-Database Streaming & Deferred Indexing for 256M-Track MusicBrainz Enrichment:**
+   - *Challenge:* Fetching 256M ISRCs into client memory exhausted macOS application RAM, while maintaining 13 B-tree/unique indexes active during `COPY` onto an external HDD saturated random IOPS (`DataFileRead` bottlenecks).
+   - *Solution:* Implemented server-side named cursors (`itersize=50,000`–`100,000`) streaming directly into `COPY ... FROM STDIN` with constant `<50 MB` Python memory footprint, and deferred all index/primary-key builds until after bulk data loading, cutting full-catalog enrichment from >12 hours to under 1 hour.
 
 ---
 
 ## 🚀 Getting Started
 
 ### Prerequisites
-* Docker & Docker Compose
-* Python (`>= 3.10`) & [`uv`](https://docs.astral.sh/uv/) (for local PySpark execution and dependency management)
-* **Java Runtime / JDK (`11` or `17`)** (required by Apache Spark / PySpark JVM; e.g., `sudo apt install -y openjdk-17-jre-headless`)
-* Terraform (`>= 1.5`) *(for Cloud Prod Track)*
-* Google Cloud SDK (`gcloud auth application-default login`) *(for Cloud Prod Track)*
-* Kaggle API credentials (`KAGGLE_API_TOKEN` in `.env`)
+- Docker & Docker Compose
+- Python (`>= 3.10`) & [`uv`](https://docs.astral.sh/uv/) (for local PySpark execution and dependency management)
+- **Java Runtime / JDK (`11` or `17`)** (required by Apache Spark / PySpark JVM; e.g., `sudo apt install -y openjdk-17-jre-headless`)
+- Terraform (`>= 1.5`) *(for Cloud Prod Track)*
+- Google Cloud SDK (`gcloud auth application-default login`) *(for Cloud Prod Track)*
+- Kaggle API credentials (`KAGGLE_API_TOKEN` in `.env`)
 
-### 1. Provision Cloud Infrastructure
+### 1. Provision Cloud Infrastructure *(Optional — Cloud Prod Track)*
 
     cd terraform
     terraform init
     terraform apply
 
-### 2. Start Kestra & Local PostgreSQL Stack
+### 2. Start Kestra & PostgreSQL Services
 
-    cp .env.example .env  # Add your KAGGLE_API_TOKEN
-    docker compose up -d
+For standard single-host deployments (cloud VM, workstation, or laptop):
+
+    cp .env.example .env  # Configure KAGGLE_API_TOKEN, GCP_PROJECT_ID, GCS_BUCKET_NAME
+    docker compose --profile musicbrainz up -d
+
+For **NVIDIA Jetson Orin Nano** edge deployments with an external HDD tablespace (`/mnt/hdd_jetson/pg_hdd_tablespace`):
+
+    docker compose -f docker-compose.yml -f docker-compose.jetson.yml up -d spotify_db
 
 Access Kestra UI at `http://localhost:8080` (`admin@kestra.io` / `Admin1234!`) and pgAdmin at `http://localhost:8085`.
 
 ### 3. Run the Pipeline
 1. **Initialize KV Store:** Execute `00_gcp_kv_setup` in Kestra (`company.team` namespace).
-2. **Local Dev Track:** Download the dev dataset subset and run `02_spotify_process_local` to populate PostgreSQL with primary keys and foreign-key indexes.
-3. **Full Edge Track (NVIDIA Jetson Orin Nano - 100% Core Catalog):**
-   - Start PostgreSQL (`docker compose up -d spotify_db`), mount the full Parquet archive (e.g., `/mnt/hdd_jetson/datasets/spotify-metadata-by-annas-archive`), optionally prepare `/mnt/hdd_jetson/pg_hdd_tablespace` (`chown 999:999`) for hybrid NVMe/HDD storage, and run via Kestra (`02_spotify_process_jetson`) or CLI:
+2. **Populate Spotify Warehouse (`spotify_db`):**
+   - **Local Dev Track:** Download the Kaggle dev subset and run `02_spotify_process_local` to populate PostgreSQL with primary keys and foreign-key indexes.
+   - **Full Edge Track (NVIDIA Jetson Orin Nano - 100% Core Catalog):** Mount the full Parquet archive (e.g., `/mnt/hdd_jetson/datasets/spotify-metadata-by-annas-archive`), prepare `/mnt/hdd_jetson/pg_hdd_tablespace` (`chown 999:999`), and run via Kestra (`02_spotify_process_jetson`) or CLI:
      ```bash
      uv sync
      nohup uv run python scripts/process_data_jetson.py > ingest_jetson.log 2>&1 &
      ```
-   - *(Pass `--include-playlists` only if sufficient NVMe/HDD storage is available for the 1.7B playlist-track rows).*
+     *(Pass `--include-playlists` only if sufficient NVMe/HDD storage is available for the 1.7B playlist-track rows).*
+3. **Stage & Enrich with MusicBrainz (`musicbrainz_db` $\rightarrow$ `spotify_db` `mb.*`):**
+   - Run **`05_musicbrainz_staging`** in Kestra (or `uv run python scripts/ingest_musicbrainz_staging.py`) to load the official MusicBrainz database dump (`mbdump.tar.bz2` & `mbdump-derived.tar.bz2`) into `musicbrainz_db`.
+   - Run **`06_musicbrainz_enrichment`** in Kestra (or `uv run python scripts/enrich_spotify_from_musicbrainz.py`, optionally passing `--limit 1000000` for validation) to populate the `mb.*` satellite and bridge tables in `spotify_db`. Set `spotify_host` and `spotify_tablespace: hdd_space` when targeting a remote Jetson instance.
 4. **Cloud Production Track:** Execute the master orchestrator **`04_spotify_full_pipeline`** (toggling `run_ingestion` and `run_pyspark_etl` as needed) to populate BigQuery Raw, build all 13 Analytical Marts, and generate `assets/audio_features_correlation_matrix.png`.
