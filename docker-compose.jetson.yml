@@ -1,0 +1,4 @@
+services:
+  spotify_db:
+    volumes:
+      - /mnt/hdd_jetson/pg_hdd_tablespace:/mnt/hdd_jetson/pg_hdd_tablespace

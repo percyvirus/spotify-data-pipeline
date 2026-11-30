@@ -16,14 +16,13 @@ services:
     container_name: spotify_db
     restart: unless-stopped
     environment:
-      POSTGRES_USER: root
-      POSTGRES_PASSWORD: root
-      POSTGRES_DB: spotify_db
+      POSTGRES_USER: ${SPOTIFY_POSTGRES_USER:-root}
+      POSTGRES_PASSWORD: ${SPOTIFY_POSTGRES_PASSWORD:-root}
+      POSTGRES_DB: ${SPOTIFY_POSTGRES_DB:-spotify_db}
     ports:
       - "5432:5432"
     volumes:
       - spotify_postgres_data:/var/lib/postgresql
-      - /mnt/hdd_jetson/pg_hdd_tablespace:/mnt/hdd_jetson/pg_hdd_tablespace
     shm_size: '1gb'
     command: >
       postgres
@@ -32,7 +31,7 @@ services:
       -c maintenance_work_mem=512MB
       -c effective_cache_size=4GB
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -d spotify_db -U root"]
+      test: ["CMD-SHELL", "pg_isready -d ${SPOTIFY_POSTGRES_DB:-spotify_db} -U ${SPOTIFY_POSTGRES_USER:-root}"]
       interval: 30s
       timeout: 10s
       retries: 10
@@ -42,9 +41,9 @@ services:
     profiles: ["musicbrainz"]
     restart: unless-stopped
     environment:
-      POSTGRES_USER: musicbrainz
-      POSTGRES_PASSWORD: musicbrainz
-      POSTGRES_DB: musicbrainz_db
+      POSTGRES_USER: ${MB_POSTGRES_USER:-musicbrainz}
+      POSTGRES_PASSWORD: ${MB_POSTGRES_PASSWORD:-musicbrainz}
+      POSTGRES_DB: ${MB_POSTGRES_DB:-musicbrainz_db}
     ports:
       - "5433:5432"
     volumes:
@@ -128,7 +127,7 @@ services:
             env-vars-prefix: ENV_
           server:
             basicAuth:
-              username: "admin@kestra.io" # it must be a valid email address
+              username: "admin@kestra.io"
               password: Admin1234!
           repository:
             type: postgres
@@ -142,8 +141,8 @@ services:
             tmpDir:
               path: /tmp/kestra-wd/tmp
           url: http://localhost:8080/
-      GCP_PROJECT_ID: ${GCP_PROJECT_ID:-spotify-data-pipeline-513809}
-      GCS_BUCKET_NAME: ${GCS_BUCKET_NAME:-spotify-datalake-spotify-data-pipeline-513809}
+      GCP_PROJECT_ID: ${GCP_PROJECT_ID:-your-gcp-project-id}
+      GCS_BUCKET_NAME: ${GCS_BUCKET_NAME:-your-gcs-bucket-name}
       KAGGLE_API_TOKEN: ${KAGGLE_API_TOKEN}
     ports:
       - "8080:8080"

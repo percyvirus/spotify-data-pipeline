@@ -1,0 +1,56 @@
+id: 06_musicbrainz_enrichment
+namespace: company.team
+description: Enrich Spotify catalog (spotify_db) with relational metadata from MusicBrainz (musicbrainz_db)
+
+inputs:
+  - id: spotify_host
+    type: STRING
+    defaults: "spotify_db"
+    description: Target Postgres host ('spotify_db' for single-host Docker, or Jetson IP e.g. '100.72.143.74')
+  - id: spotify_tablespace
+    type: STRING
+    defaults: ""
+    description: Optional target Postgres tablespace (leave empty for default, or 'hdd_space' on Jetson)
+  - id: limit
+    type: INT
+    required: false
+    description: Optional track limit for testing (leave empty for full catalog)
+
+tasks:
+  - id: enrich_spotify_catalog
+    type: io.kestra.plugin.scripts.python.Commands
+    containerImage: python:3.11-slim
+    docker:
+      networkMode: spotify-data-pipeline_default
+      volumes:
+        - "{{ envs.project_dir }}/scripts:/app/scripts:ro"
+    env:
+      MB_POSTGRES_HOST: "musicbrainz_db"
+      MB_POSTGRES_PORT: "5432"
+      MB_POSTGRES_DB: "musicbrainz_db"
+      MB_POSTGRES_USER: "musicbrainz"
+      MB_POSTGRES_PASSWORD: "musicbrainz"
+      SPOTIFY_POSTGRES_HOST: "{{ inputs.spotify_host }}"
+      SPOTIFY_POSTGRES_PORT: "5432"
+      SPOTIFY_POSTGRES_DB: "spotify_db"
+      SPOTIFY_POSTGRES_USER: "root"
+      SPOTIFY_POSTGRES_PASSWORD: "root"
+      SPOTIFY_TABLESPACE: "{{ inputs.spotify_tablespace }}"
+    beforeCommands:
+      - pip install --no-cache-dir psycopg[binary]
+    commands:
+      - |
+        python /app/scripts/enrich_spotify_from_musicbrainz.py \
+          {% if inputs.limit is not null %}--limit {{ inputs.limit }}{% endif %}
+
+triggers:
+  - id: after_musicbrainz_staging
+    type: io.kestra.plugin.core.trigger.Flow
+    disabled: true
+    conditions:
+      - type: io.kestra.plugin.core.condition.ExecutionFlow
+        namespace: company.team
+        flowId: 05_musicbrainz_staging
+      - type: io.kestra.plugin.core.condition.ExecutionStatus
+        in:
+          - SUCCESS
