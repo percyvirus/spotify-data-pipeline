@@ -215,7 +215,7 @@ WHERE m.work_mbid IS NOT NULL;
 
 
 def prepare_target_tables(sp_conn: psycopg.Connection):
-    print(f"[{time.strftime('%H:%M:%S')}] Preparing target schema & dropping old indexes on Jetson ({SP_HOST})...", flush=True)
+    print(f"[{time.strftime('%H:%M:%S')}] Preparing target schema & dropping old indexes on ({SP_HOST})...", flush=True)
     with sp_conn.cursor() as cur:
         # Drop old schema tables if schema evolved (e.g. new columns added)
         cur.execute("""
@@ -233,7 +233,7 @@ def prepare_target_tables(sp_conn: psycopg.Connection):
 
 def stream_spotify_isrcs_to_mb(sp_conn: psycopg.Connection, mb_conn: psycopg.Connection, limit: int | None = None):
     limit_msg = f" (LIMIT {limit:,})" if limit else ""
-    print(f"[{time.strftime('%H:%M:%S')}] Streaming distinct (track_id, isrc) from Jetson{limit_msg}...", flush=True)
+    print(f"[{time.strftime('%H:%M:%S')}] Streaming distinct (track_id, isrc) from {SP_HOST}{limit_msg}...", flush=True)
     limit_clause = f"LIMIT {int(limit)}" if limit else ""
     query = f"""
         SELECT id, UPPER(REGEXP_REPLACE(TRIM(spotify_isrc), '[^A-Za-z0-9]', '', 'g')) AS clean_isrc
@@ -353,7 +353,7 @@ def transfer_track_matches(mb_conn: psycopg.Connection, sp_conn: psycopg.Connect
                 if row[8] is not None:
                     matched_work_mbids.add(str(row[8]))
                 if row_count % 250_000 == 0:
-                    print(f"  -> Streamed {row_count:,} enriched track rows to Jetson...", flush=True)
+                    print(f"  -> Streamed {row_count:,} enriched track rows to target DB...", flush=True)
 
     sp_conn.commit()
     print(
@@ -411,7 +411,7 @@ def transfer_recording_metadata(mb_conn: psycopg.Connection, sp_conn: psycopg.Co
                 sp_copy.write_row(row)
                 artist_count += 1
     sp_conn.commit()
-    print(f"[{time.strftime('%H:%M:%S')}] Loaded {artist_count:,} Recording main artist credits into Jetson.", flush=True)
+    print(f"[{time.strftime('%H:%M:%S')}] Loaded {artist_count:,} Recording main artist credits into target DB.", flush=True)
 
     # 2. Recording production / instrument / vocal credits (l_artist_recording)
     with sp_conn.cursor() as sp_cur:
@@ -456,9 +456,9 @@ def transfer_recording_metadata(mb_conn: psycopg.Connection, sp_conn: psycopg.Co
                 sp_copy.write_row(row)
                 credit_count += 1
                 if credit_count % 250_000 == 0:
-                    print(f"  -> Streamed {credit_count:,} recording credit rows to Jetson...", flush=True)
+                    print(f"  -> Streamed {credit_count:,} recording credit rows to target DB...", flush=True)
     sp_conn.commit()
-    print(f"[{time.strftime('%H:%M:%S')}] Loaded {credit_count:,} Recording production/instrument credits into Jetson.", flush=True)
+    print(f"[{time.strftime('%H:%M:%S')}] Loaded {credit_count:,} Recording production/instrument credits into target DB.", flush=True)
 
 
 def transfer_work_metadata(mb_conn: psycopg.Connection, sp_conn: psycopg.Connection, work_mbids: set[str]):
@@ -490,7 +490,7 @@ def transfer_work_metadata(mb_conn: psycopg.Connection, sp_conn: psycopg.Connect
                 sp_copy.write_row(row)
                 iswc_count += 1
     sp_conn.commit()
-    print(f"[{time.strftime('%H:%M:%S')}] Loaded {iswc_count:,} Work ISWC records into Jetson.", flush=True)
+    print(f"[{time.strftime('%H:%M:%S')}] Loaded {iswc_count:,} Work ISWC records into target DB.", flush=True)
 
     # 2. All Work Languages (1:N)
     with sp_conn.cursor() as sp_cur:
@@ -511,7 +511,7 @@ def transfer_work_metadata(mb_conn: psycopg.Connection, sp_conn: psycopg.Connect
                 sp_copy.write_row(row)
                 lang_count += 1
     sp_conn.commit()
-    print(f"[{time.strftime('%H:%M:%S')}] Loaded {lang_count:,} Work language records into Jetson.", flush=True)
+    print(f"[{time.strftime('%H:%M:%S')}] Loaded {lang_count:,} Work language records into target DB.", flush=True)
 
     # 3. All Work Creators + relationship attributes (1:N)
     with sp_conn.cursor() as sp_cur:
@@ -553,7 +553,7 @@ def transfer_work_metadata(mb_conn: psycopg.Connection, sp_conn: psycopg.Connect
                 sp_copy.write_row(row)
                 creator_count += 1
     sp_conn.commit()
-    print(f"[{time.strftime('%H:%M:%S')}] Loaded {creator_count:,} Work creator links into Jetson.", flush=True)
+    print(f"[{time.strftime('%H:%M:%S')}] Loaded {creator_count:,} Work creator links into target DB.", flush=True)
 
 
 def parse_args():
@@ -578,7 +578,7 @@ def main():
         transfer_recording_metadata(mb_conn, sp_conn, matched_recordings)
         transfer_work_metadata(mb_conn, sp_conn, matched_works)
 
-    print(f"[{time.strftime('%H:%M:%S')}] Building indexes and views on Jetson...", flush=True)
+    print(f"[{time.strftime('%H:%M:%S')}] Building indexes and views on target DB...", flush=True)
     with psycopg.connect(SP_DSN, autocommit=True) as sp_conn:  # noqa: SIM117
         with sp_conn.cursor() as cur:
             cur.execute(BUILD_INDEXES_AND_VIEWS_SQL.format(TBL_TS_CLAUSE=TBL_TS_CLAUSE, PK_TS_CLAUSE=PK_TS_CLAUSE,))

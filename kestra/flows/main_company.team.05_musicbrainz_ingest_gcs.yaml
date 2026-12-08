@@ -1,0 +1,36 @@
+id: 05_musicbrainz_ingest_gcs
+namespace: company.team
+description: Download MetaBrainz fullexport dumps, convert core tables to Parquet in GCS Data Lake, and load into BigQuery (musicbrainz_raw).
+
+inputs:
+  - id: dump_tag
+    type: STRING
+    required: false
+    description: Optional MetaBrainz fullexport tag (e.g. 20261128-002205). Leave empty for LATEST.
+
+  - id: skip_download
+    type: BOOLEAN
+    defaults: false
+    description: Set to true if mbdump.tar.bz2 and mbdump-derived.tar.bz2 are already cached locally.
+
+tasks:
+  - id: ingest_mb_to_gcs_and_bq
+    type: io.kestra.plugin.scripts.python.Commands
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      volumes:
+        - "{{ envs.project_dir }}/scripts:/app/scripts:ro"
+        - "{{ envs.project_dir }}/data/musicbrainz_dumps:/app/data/musicbrainz_dumps"
+        - "{{ envs.gcloud_dir }}:/root/.config/gcloud:ro"
+    containerImage: python:3.12-bookworm
+    env:
+      GCP_PROJECT_ID: "{{ kv('GCP_PROJECT_ID') }}"
+      GCS_BUCKET_NAME: "{{ kv('GCS_BUCKET_NAME') }}"
+      BQ_MB_DATASET: "musicbrainz_raw"
+      MB_DOWNLOAD_DIR: "/app/data/musicbrainz_dumps"
+      MB_DUMP_TAG: "{{ inputs.dump_tag ?? '' }}"
+      MB_SKIP_DOWNLOAD: "{{ inputs.skip_download }}"
+      GOOGLE_APPLICATION_CREDENTIALS: "/root/.config/gcloud/application_default_credentials.json"
+    commands:
+      - pip install --no-cache-dir pyarrow google-cloud-storage google-cloud-bigquery
+      - python /app/scripts/ingest_musicbrainz_to_gcs.py

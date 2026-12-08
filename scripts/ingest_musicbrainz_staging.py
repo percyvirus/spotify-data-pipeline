@@ -3,6 +3,7 @@ import os
 import tarfile
 import time
 import urllib.request
+
 import psycopg
 
 # --- Configuration ---
@@ -446,7 +447,7 @@ def main():
         download_file_if_needed(f"{MB_BASE_URL}/{dump_tag}/mbdump-derived.tar.bz2", derived_tar)
 
     print(f"[{time.strftime('%H:%M:%S')}] Initializing musicbrainz schema in PostgreSQL...", flush=True)
-    with psycopg.connect(POSTGRES_DSN, autocommit=True) as conn:
+    with psycopg.connect(POSTGRES_DSN, autocommit=True) as conn:  # noqa: SIM117
         with conn.cursor() as cur:
             cur.execute(MB_DDL)
 
@@ -455,7 +456,7 @@ def main():
         stream_tar_to_postgres(derived_tar, DERIVED_TABLES, conn)
 
     print(f"[{time.strftime('%H:%M:%S')}] Building primary keys, indexes, and helper views...", flush=True)
-    with psycopg.connect(POSTGRES_DSN, autocommit=True) as conn:
+    with psycopg.connect(POSTGRES_DSN, autocommit=True) as conn:  # noqa: SIM117
         with conn.cursor() as cur:
             cur.execute(MB_INDEXES_AND_VIEWS)
 
