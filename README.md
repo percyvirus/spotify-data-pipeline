@@ -39,7 +39,7 @@ The architecture supports a **multi-track workflow**—a **Local Track** (Postgr
     └─────────────────────────────────────────┘                                                   │
                                                                                                   ▼
                                                                             ┌───────────────────────────────────────────┐
-                                                                            │  Looker Studio BI & 9x9 Audio Heatmap     │
+                                                                            │  Data Studio BI & 9x9 Audio Heatmap       │
                                                                             └───────────────────────────────────────────┘
 
 ---
@@ -51,7 +51,7 @@ The architecture supports a **multi-track workflow**—a **Local Track** (Postgr
 - **Distributed & Streaming Processing:** [Apache Spark / PySpark 3.5.3](https://spark.apache.org/) (Hadoop GCS `2.2.5` & BigQuery `0.35.0` connectors), `PyArrow` streaming TSV-to-Parquet conversion, and Python `psycopg` v3 server-side cursor streaming (`COPY FROM STDIN`).
 - **Cloud Data Platform:** Google Cloud Storage (Data Lake) & Google BigQuery (Data Warehouse & Analytical Marts, `EU` multi-region).
 - **Local Data Warehouse:** PostgreSQL 18 with [`pgvector`](https://github.com/pgvector/pgvector) (`pgvector/pgvector:pg18`), dedicated `musicbrainz_db` staging service (`postgres:18`), pgAdmin 4, optional multi-disk `TABLESPACE` partitioning (`docker-compose.storage.yml`), and a referentially intact developer dataset subset published on Kaggle.
-- **Visualization & Analytics:** Looker Studio & Python (`Matplotlib`, `NumPy`, `Pandas`) for 2D log-density correlation matrices.
+- **Visualization & Analytics:** Data Studio & Python (`Matplotlib`, `NumPy`, `Pandas`) for 2D log-density correlation matrices.
 
 ---
 
@@ -72,7 +72,7 @@ The architecture supports a **multi-track workflow**—a **Local Track** (Postgr
     │       ├── main_company.team.05_musicbrainz_staging.yaml        # MusicBrainz official dump loader -> local musicbrainz_db
     │       ├── main_company.team.05_musicbrainz_ingest_gcs.yaml     # MusicBrainz TSV-to-Parquet loader -> GCS & BigQuery Raw
     │       ├── main_company.team.06_musicbrainz_enrichment.yaml     # Local Cross-DB ISRC enrichment -> spotify_db (mb.*)
-    │       └── main_company.team.06_musicbrainz_enrichment_bq.yaml  # Cloud BigQuery enrichment & Looker Studio Works/Covers Marts
+    │       └── main_company.team.06_musicbrainz_enrichment_bq.yaml  # Cloud BigQuery enrichment & Data Studio Works/Covers Marts
     ├── scripts/
     │   ├── lib/
     │   │   └── gcs-connector-hadoop3-2.2.5.jar                      # Official Google Cloud Storage connector for Hadoop 3

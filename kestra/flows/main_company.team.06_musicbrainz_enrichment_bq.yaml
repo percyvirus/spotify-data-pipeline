@@ -1,6 +1,6 @@
 id: 06_musicbrainz_enrichment_bq
 namespace: company.team
-description: Join Spotify Raw (dim_tracks) with MusicBrainz Raw in BigQuery and materialize Looker Studio marts for Works, Covers, Originals, and Creators.
+description: Join Spotify Raw (dim_tracks) with MusicBrainz Raw in BigQuery and materialize Data Studio marts for Works, Covers, Originals, and Creators.
 
 variables:
   project_id: "{{ kv('GCP_PROJECT_ID') }}"
@@ -17,7 +17,7 @@ tasks:
     location: "EU"
     ifExists: SKIP
 
-  # 1. Tabla principal track <-> recording <-> work (equivalente a mb.sat_track_musicbrainz)
+  # 1. Main track <-> recording <-> work satellite table (equivalent to mb.sat_track_musicbrainz)
   - id: build_sat_track_musicbrainz
     type: io.kestra.plugin.gcp.bigquery.Query
     projectId: "{{ render(vars.project_id) }}"
@@ -117,12 +117,12 @@ tasks:
         mr.recording_disambiguation, mr.recording_rating, mr.recording_rating_count,
         w.id, w.gid, w.name, wt.name, wm.rating, wm.rating_count, lt.name;
 
-  # 2. En paralelo: Bridges de artistas/creadores + Marts analíticos para Looker Studio
-  - id: build_looker_marts
+  # 2. Build analytical marts for Data Studio in parallel
+  - id: build_data_marts
     type: io.kestra.plugin.core.flow.Parallel
     concurrent: 4
     tasks:
-      # Mart A: Resumen por Obra Musical (Work) — Original vs Covers, Popularidad, Idioma, ISWC y Autores
+      # Mart A: Musical Work Summary — Originals vs. Covers, Popularity, Language, ISWC & Creators
       - id: mart_mb_works_summary
         type: io.kestra.plugin.gcp.bigquery.Query
         projectId: "{{ render(vars.project_id) }}"
@@ -210,7 +210,7 @@ tasks:
             wc.creators_list, wc.composers, wc.lyricists,
             op.original_track_name, op.original_artists, op.original_year, op.original_popularity;
 
-      # Mart B: Detailed Track <-> Work <-> Artists Explorer (for Looker Studio drill-down)
+      # Mart B: Detailed Track <-> Work <-> Artists Explorer (for Data Studio drill-down)
       - id: mart_mb_work_versions_detail
         type: io.kestra.plugin.gcp.bigquery.Query
         projectId: "{{ render(vars.project_id) }}"
