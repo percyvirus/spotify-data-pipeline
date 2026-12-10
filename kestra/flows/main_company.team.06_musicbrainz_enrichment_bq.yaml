@@ -17,10 +17,18 @@ tasks:
     location: "EU"
     ifExists: SKIP
 
+  - id: create_marts_dataset
+    type: io.kestra.plugin.gcp.bigquery.CreateDataset
+    projectId: "{{ render(vars.project_id) }}"
+    name: "{{ render(vars.mart_ds) }}"
+    location: "EU"
+    ifExists: SKIP
+
   # 1. Main track <-> recording <-> work satellite table (equivalent to mb.sat_track_musicbrainz)
   - id: build_sat_track_musicbrainz
     type: io.kestra.plugin.gcp.bigquery.Query
     projectId: "{{ render(vars.project_id) }}"
+    location: "EU"
     sql: |
       CREATE OR REPLACE TABLE `{{ render(vars.project_id) }}.{{ render(vars.enriched_ds) }}.sat_track_musicbrainz`
       CLUSTER BY work_mbid, is_cover AS
@@ -126,6 +134,7 @@ tasks:
       - id: mart_mb_works_summary
         type: io.kestra.plugin.gcp.bigquery.Query
         projectId: "{{ render(vars.project_id) }}"
+        location: "EU"
         sql: |
           CREATE OR REPLACE TABLE `{{ render(vars.project_id) }}.{{ render(vars.mart_ds) }}.mart_mb_works_summary` AS
           WITH work_creators AS (
@@ -214,6 +223,7 @@ tasks:
       - id: mart_mb_work_versions_detail
         type: io.kestra.plugin.gcp.bigquery.Query
         projectId: "{{ render(vars.project_id) }}"
+        location: "EU"
         sql: |
           CREATE OR REPLACE TABLE `{{ render(vars.project_id) }}.{{ render(vars.mart_ds) }}.mart_mb_work_versions_detail`
           CLUSTER BY work_mbid, version_category AS
@@ -274,6 +284,7 @@ tasks:
       - id: mart_mb_artist_cover_profile
         type: io.kestra.plugin.gcp.bigquery.Query
         projectId: "{{ render(vars.project_id) }}"
+        location: "EU"
         sql: |
           CREATE OR REPLACE TABLE `{{ render(vars.project_id) }}.{{ render(vars.mart_ds) }}.mart_mb_artist_cover_profile` AS
           SELECT

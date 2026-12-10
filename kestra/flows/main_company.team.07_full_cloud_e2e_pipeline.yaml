@@ -1,0 +1,96 @@
+id: 07_full_cloud_e2e_pipeline
+namespace: company.team
+description: End-to-End Cloud Pipeline for Spotify + MusicBrainz Works & Covers (ingests the 10 core Spotify catalog Parquet tables, MusicBrainz fullexport dumps, and Data Studio marts).
+
+inputs:
+  - id: run_spotify_ingest
+    type: BOOLEAN
+    defaults: true
+    description: Download and upload the 10 core Spotify catalog Parquet files (tracks, albums, artists, audio features, bridges, images) to GCS.
+
+  - id: run_spotify_bq_load
+    type: BOOLEAN
+    defaults: true
+    description: Load the 10 core Spotify Star Schema tables into BigQuery (spotify_data_raw).
+
+  - id: run_musicbrainz_ingest
+    type: BOOLEAN
+    defaults: true
+    description: Ingest MetaBrainz fullexport dumps to GCS Parquet and BigQuery (musicbrainz_raw).
+
+  - id: mb_dump_tag
+    type: STRING
+    required: false
+    description: Optional MetaBrainz fullexport tag (e.g. 20261128-002205). Leave empty for LATEST.
+
+  - id: mb_skip_download
+    type: BOOLEAN
+    defaults: false
+    description: Set to true if MusicBrainz dumps are already cached in data/musicbrainz_dumps.
+
+tasks:
+  - id: step_1_ingest_spotify_core
+    type: io.kestra.plugin.core.flow.If
+    condition: "{{ inputs.run_spotify_ingest }}"
+    then:
+      - id: ingest_spotify_core_parquet
+        type: io.kestra.plugin.scripts.python.Commands
+        taskRunner:
+          type: io.kestra.plugin.scripts.runner.docker.Docker
+          volumes:
+            - "{{ envs.project_dir }}/scripts:/app/scripts:ro"
+            - "{{ envs.gcloud_dir }}:/root/.config/gcloud:ro"
+        containerImage: python:3.12-bookworm
+        env:
+          KAGGLE_API_TOKEN: "{{ envs.kaggle_api_token }}"
+          GCP_PROJECT_ID: "{{ kv('GCP_PROJECT_ID') }}"
+          GCS_BUCKET_NAME: "{{ kv('GCS_BUCKET_NAME') }}"
+          INGEST_MODE: "works_covers"
+          GOOGLE_APPLICATION_CREDENTIALS: "/root/.config/gcloud/application_default_credentials.json"
+        commands:
+          - pip install --no-cache-dir kaggle google-cloud-storage tqdm six
+          - python /app/scripts/ingest_to_gcs.py
+
+  - id: step_2_process_spotify_core
+    type: io.kestra.plugin.core.flow.If
+    condition: "{{ inputs.run_spotify_bq_load }}"
+    then:
+      - id: load_spotify_core_bq
+        type: io.kestra.plugin.scripts.python.Commands
+        taskRunner:
+          type: io.kestra.plugin.scripts.runner.docker.Docker
+          volumes:
+            - "{{ envs.project_dir }}/scripts:/app/scripts:ro"
+            - "{{ envs.gcloud_dir }}:/root/.config/gcloud:ro"
+        containerImage: python:3.12-bookworm
+        env:
+          GCP_PROJECT_ID: "{{ kv('GCP_PROJECT_ID') }}"
+          GCS_BUCKET_NAME: "{{ kv('GCS_BUCKET_NAME') }}"
+          GCP_DATASET: "{{ kv('GCP_DATASET') }}"
+          PROCESS_MODE: "works_covers"
+          GOOGLE_APPLICATION_CREDENTIALS: "/root/.config/gcloud/application_default_credentials.json"
+        commands:
+          - apt-get update && apt-get install -y default-jre
+          - pip install --no-cache-dir pyspark==3.5.3
+          - python /app/scripts/process_data_gcs.py
+
+  - id: step_3_ingest_musicbrainz
+    type: io.kestra.plugin.core.flow.If
+    condition: "{{ inputs.run_musicbrainz_ingest }}"
+    then:
+      - id: call_mb_ingest_gcs
+        type: io.kestra.plugin.core.flow.Subflow
+        namespace: company.team
+        flowId: 05_musicbrainz_ingest_gcs
+        inputs:
+          dump_tag: "{{ inputs.mb_dump_tag ?? '' }}"
+          skip_download: "{{ inputs.mb_skip_download }}"
+        wait: true
+        transmitFailed: true
+
+  - id: step_4_enrich_and_build_marts
+    type: io.kestra.plugin.core.flow.Subflow
+    namespace: company.team
+    flowId: 06_musicbrainz_enrichment_bq
+    wait: true
+    transmitFailed: true
