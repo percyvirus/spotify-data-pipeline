@@ -1,36 +1,40 @@
 id: 06_musicbrainz_enrichment_bq
-namespace: company.team
-description: Join Spotify Raw (dim_tracks) with MusicBrainz Raw in BigQuery and materialize Data Studio marts for Works, Covers, Originals, and Creators.
+namespace: main_company.team
+
+description: |
+  Enriches Spotify tracks (spotify_data_raw) with MusicBrainz metadata (musicbrainz_raw)
+  via normalized 12-char ISRC matching in BigQuery. Builds:
+    1. spotify_musicbrainz_enriched.sat_track_musicbrainz (full ISRC -> recording -> work satellite)
+    2. spotify_data_marts.mart_mb_works_summary (canonical original detection & mutually exclusive counts)
+    3. spotify_data_marts.mart_mb_work_versions_detail (deduplicated 1:1 per work+track with credits & audio features)
+    4. spotify_data_marts.mart_mb_artist_cover_profile (artist repertoire & cover ratio metrics)
+    5. spotify_data_marts.mart_mb_recording_credits (granular studio personnel & instrumentation per recording)
 
 variables:
-  project_id: "{{ kv('GCP_PROJECT_ID') }}"
-  sp_raw: "{{ kv('GCP_DATASET') }}"
+  project_id: "spotify-mb-works-covers"
+  location: "EU"
+  sp_raw: "spotify_data_raw"
   mb_raw: "musicbrainz_raw"
-  enriched_ds: "spotify_musicbrainz_enriched"
-  mart_ds: "spotify_data_marts"
+  sp_enriched: "spotify_musicbrainz_enriched"
+  sp_marts: "spotify_data_marts"
 
 tasks:
-  - id: create_enriched_dataset
-    type: io.kestra.plugin.gcp.bigquery.CreateDataset
+  - id: ensure_datasets
+    type: io.kestra.plugin.gcp.bigquery.Query
     projectId: "{{ render(vars.project_id) }}"
-    name: "{{ render(vars.enriched_ds) }}"
-    location: "EU"
-    ifExists: SKIP
+    location: "{{ render(vars.location) }}"
+    sql: |
+      CREATE SCHEMA IF NOT EXISTS `{{ render(vars.project_id) }}.{{ render(vars.sp_enriched) }}`
+        OPTIONS(location = "{{ render(vars.location) }}");
+      CREATE SCHEMA IF NOT EXISTS `{{ render(vars.project_id) }}.{{ render(vars.sp_marts) }}`
+        OPTIONS(location = "{{ render(vars.location) }}");
 
-  - id: create_marts_dataset
-    type: io.kestra.plugin.gcp.bigquery.CreateDataset
-    projectId: "{{ render(vars.project_id) }}"
-    name: "{{ render(vars.mart_ds) }}"
-    location: "EU"
-    ifExists: SKIP
-
-  # 1. Main track <-> recording <-> work satellite table (equivalent to mb.sat_track_musicbrainz)
   - id: build_sat_track_musicbrainz
     type: io.kestra.plugin.gcp.bigquery.Query
     projectId: "{{ render(vars.project_id) }}"
-    location: "EU"
+    location: "{{ render(vars.location) }}"
     sql: |
-      CREATE OR REPLACE TABLE `{{ render(vars.project_id) }}.{{ render(vars.enriched_ds) }}.sat_track_musicbrainz`
+      CREATE OR REPLACE TABLE `{{ render(vars.project_id) }}.{{ render(vars.sp_enriched) }}.sat_track_musicbrainz`
       CLUSTER BY work_mbid, is_cover AS
       WITH clean_spotify_tracks AS (
         SELECT
@@ -60,8 +64,11 @@ tasks:
           r.length AS recording_length_ms,
           NULLIF(r.comment, '') AS recording_disambiguation,
           rm.rating AS recording_rating,
-          rm.rating_count AS recording_rating_count
+          rm.rating_count AS recording_rating_count,
+          SAFE_CAST(SUBSTR(TRIM(al.spotify_release_date), 1, 4) AS INT64) AS first_release_year
         FROM clean_spotify_tracks st
+        LEFT JOIN `{{ render(vars.project_id) }}.{{ render(vars.sp_raw) }}.dim_albums` al
+          ON al.id = st.album_id
         JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.isrc` i
           ON UPPER(TRIM(i.isrc)) = st.clean_isrc
         JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.recording` r
@@ -84,6 +91,7 @@ tasks:
         mr.recording_disambiguation,
         mr.recording_rating,
         mr.recording_rating_count,
+        mr.first_release_year,
         w.id AS work_id,
         w.gid AS work_mbid,
         w.name AS work_title,
@@ -93,6 +101,17 @@ tasks:
         lt.name AS link_type,
         MIN(l.begin_date_year) AS link_begin_year,
         MAX(l.end_date_year) AS link_end_year,
+        NULLIF(
+          LEAST(
+            COALESCE(MIN(l.begin_date_year), 9999),
+            COALESCE(mr.first_release_year, 9999),
+            COALESCE(
+              SAFE_CAST(REGEXP_EXTRACT(IFNULL(mr.recording_disambiguation, ''), r'\b(19\d{2}|20\d{2})\b') AS INT64),
+              9999
+            )
+          ),
+          9999
+        ) AS effective_recording_year,
         LOGICAL_OR(IFNULL(lat.name = 'cover', FALSE)) AS is_cover,
         LOGICAL_OR(IFNULL(lat.name = 'live', FALSE)) AS is_live,
         LOGICAL_OR(IFNULL(lat.name = 'partial', FALSE)) AS is_partial,
@@ -123,191 +142,442 @@ tasks:
         mr.spotify_duration_ms, mr.album_id, mr.matched_isrc,
         mr.recording_id, mr.recording_mbid, mr.recording_title, mr.recording_length_ms,
         mr.recording_disambiguation, mr.recording_rating, mr.recording_rating_count,
+        mr.first_release_year,
         w.id, w.gid, w.name, wt.name, wm.rating, wm.rating_count, lt.name;
 
-  # 2. Build analytical marts for Data Studio in parallel
-  - id: build_data_marts
-    type: io.kestra.plugin.core.flow.Parallel
-    concurrent: 4
-    tasks:
-      # Mart A: Musical Work Summary — Originals vs. Covers, Popularity, Language, ISWC & Creators
-      - id: mart_mb_works_summary
-        type: io.kestra.plugin.gcp.bigquery.Query
-        projectId: "{{ render(vars.project_id) }}"
-        location: "EU"
-        sql: |
-          CREATE OR REPLACE TABLE `{{ render(vars.project_id) }}.{{ render(vars.mart_ds) }}.mart_mb_works_summary` AS
-          WITH work_creators AS (
-            SELECT
-              law.entity1 AS work_id,
-              STRING_AGG(DISTINCT CONCAT(a.name, ' (', lt.name, ')'), ', ' ORDER BY CONCAT(a.name, ' (', lt.name, ')') LIMIT 10) AS creators_list,
-              STRING_AGG(DISTINCT IF(lt.name IN ('composer', 'writer'), a.name, NULL), ', ') AS composers,
-              STRING_AGG(DISTINCT IF(lt.name = 'lyricist', a.name, NULL), ', ') AS lyricists
-            FROM `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.l_artist_work` law
-            JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.artist` a ON a.id = law.entity0
-            JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.link` l ON l.id = law.link
-            JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.link_type` lt ON lt.id = l.link_type
-            GROUP BY 1
-          ),
-          work_langs AS (
-            SELECT
-              wl.work AS work_id,
-              STRING_AGG(DISTINCT lang.name, ', ') AS work_languages
-            FROM `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.work_language` wl
-            JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.language` lang ON lang.id = wl.language
-            GROUP BY 1
-          ),
-          work_iswcs AS (
-            SELECT
-              work AS work_id,
-              MIN(TRIM(iswc)) AS primary_iswc
-            FROM `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.iswc`
-            GROUP BY 1
-          ),
-          original_pick AS (
-            SELECT
-              s.work_mbid,
-              s.spotify_id AS original_spotify_id,
-              s.spotify_name AS original_track_name,
-              s.spotify_popularity AS original_popularity,
-              s.link_begin_year AS original_year,
-              STRING_AGG(DISTINCT a.name, ', ') AS original_artists
-            FROM `{{ render(vars.project_id) }}.{{ render(vars.enriched_ds) }}.sat_track_musicbrainz` s
-            JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.recording` r ON r.id = s.recording_id
-            JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.artist_credit_name` acn ON acn.artist_credit = r.artist_credit
-            JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.artist` a ON a.id = acn.artist
-            WHERE s.work_mbid IS NOT NULL
-              AND s.is_cover = FALSE
-              AND s.is_karaoke = FALSE
-              AND s.is_medley = FALSE
-            GROUP BY 1, 2, 3, 4, 5
-            QUALIFY ROW_NUMBER() OVER (
-              PARTITION BY s.work_mbid
-              ORDER BY s.link_begin_year ASC NULLS LAST, s.spotify_popularity DESC NULLS LAST
-            ) = 1
-          )
-          SELECT
-            s.work_mbid,
-            ANY_VALUE(s.work_title) AS work_title,
-            ANY_VALUE(s.work_type) AS work_type,
-            wi.primary_iswc,
-            wl.work_languages,
-            wc.creators_list,
-            wc.composers,
-            wc.lyricists,
-            op.original_track_name,
-            op.original_artists,
-            op.original_year,
-            op.original_popularity,
-            COUNT(DISTINCT s.track_id) AS total_spotify_tracks,
-            COUNT(DISTINCT s.recording_mbid) AS total_mb_recordings,
-            COUNT(DISTINCT IF(s.is_cover, s.track_id, NULL)) AS cover_tracks_count,
-            COUNT(DISTINCT IF(s.is_cover, s.recording_mbid, NULL)) AS cover_recordings_count,
-            COUNT(DISTINCT IF(NOT s.is_cover, s.track_id, NULL)) AS non_cover_tracks_count,
-            COUNT(DISTINCT IF(s.is_live, s.track_id, NULL)) AS live_tracks_count,
-            COUNT(DISTINCT IF(s.is_instrumental, s.track_id, NULL)) AS instrumental_tracks_count,
-            MAX(IF(s.is_cover, s.spotify_popularity, NULL)) AS max_cover_popularity,
-            ROUND(AVG(IF(s.is_cover, s.spotify_popularity, NULL)), 1) AS avg_cover_popularity
-          FROM `{{ render(vars.project_id) }}.{{ render(vars.enriched_ds) }}.sat_track_musicbrainz` s
-          LEFT JOIN work_creators wc ON wc.work_id = s.work_id
-          LEFT JOIN work_langs wl ON wl.work_id = s.work_id
-          LEFT JOIN work_iswcs wi ON wi.work_id = s.work_id
-          LEFT JOIN original_pick op ON op.work_mbid = s.work_mbid
-          WHERE s.work_mbid IS NOT NULL
-          GROUP BY
-            s.work_mbid, wi.primary_iswc, wl.work_languages,
-            wc.creators_list, wc.composers, wc.lyricists,
-            op.original_track_name, op.original_artists, op.original_year, op.original_popularity;
+  - id: build_mart_recording_credits
+    type: io.kestra.plugin.gcp.bigquery.Query
+    projectId: "{{ render(vars.project_id) }}"
+    location: "{{ render(vars.location) }}"
+    sql: |
+      CREATE OR REPLACE TABLE `{{ render(vars.project_id) }}.{{ render(vars.sp_marts) }}.mart_mb_recording_credits`
+      CLUSTER BY recording_mbid, role AS
+      WITH enriched_recordings AS (
+        SELECT DISTINCT recording_id, recording_mbid
+        FROM `{{ render(vars.project_id) }}.{{ render(vars.sp_enriched) }}.sat_track_musicbrainz`
+      )
+      SELECT
+        er.recording_mbid,
+        a.gid AS artist_mbid,
+        a.name AS artist_name,
+        atype.name AS artist_type,
+        ar.name AS artist_country,
+        lt.name AS role,
+        ARRAY_AGG(DISTINCT lat.name IGNORE NULLS ORDER BY lat.name) AS attributes,
+        MIN(l.begin_date_year) AS credit_begin_year,
+        MAX(l.end_date_year) AS credit_end_year
+      FROM enriched_recordings er
+      JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.l_artist_recording` lar
+        ON lar.entity1 = er.recording_id
+      JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.artist` a
+        ON a.id = lar.entity0
+      LEFT JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.artist_type` atype
+        ON atype.id = a.type
+      LEFT JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.area` ar
+        ON ar.id = a.area
+      JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.link` l
+        ON l.id = lar.link
+      JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.link_type` lt
+        ON lt.id = l.link_type
+      LEFT JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.link_attribute` la
+        ON la.link = l.id
+      LEFT JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.link_attribute_type` lat
+        ON lat.id = la.attribute_type
+      GROUP BY
+        er.recording_mbid, a.gid, a.name, atype.name, ar.name, lt.name;
 
-      # Mart B: Detailed Track <-> Work <-> Artists Explorer (for Data Studio drill-down)
-      - id: mart_mb_work_versions_detail
-        type: io.kestra.plugin.gcp.bigquery.Query
-        projectId: "{{ render(vars.project_id) }}"
-        location: "EU"
-        sql: |
-          CREATE OR REPLACE TABLE `{{ render(vars.project_id) }}.{{ render(vars.mart_ds) }}.mart_mb_work_versions_detail`
-          CLUSTER BY work_mbid, version_category AS
-          WITH rec_artists AS (
-            SELECT
-              r.id AS recording_id,
-              STRING_AGG(CONCAT(a.name, acn.join_phrase), '' ORDER BY acn.position) AS mb_recording_artists,
-              ANY_VALUE(ar.name) AS primary_artist_country,
-              ANY_VALUE(atype.name) AS primary_artist_type
-            FROM `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.recording` r
-            JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.artist_credit_name` acn ON acn.artist_credit = r.artist_credit
-            JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.artist` a ON a.id = acn.artist
-            LEFT JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.area` ar ON ar.id = a.area
-            LEFT JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.artist_type` atype ON atype.id = a.type
-            GROUP BY 1
-          )
-          SELECT
-            s.work_mbid,
-            s.work_title,
-            s.work_type,
-            s.track_id,
-            s.spotify_id,
-            s.spotify_name AS track_name,
-            s.matched_isrc AS isrc,
-            s.spotify_popularity AS popularity,
-            ROUND(s.spotify_duration_ms / 1000.0, 1) AS duration_sec,
-            s.recording_mbid,
-            s.recording_title,
-            ra.mb_recording_artists AS performing_artists,
-            ra.primary_artist_country AS artist_country,
-            ra.primary_artist_type AS artist_type,
-            s.link_begin_year AS performance_year,
-            CASE
-              WHEN s.is_cover AND s.is_live THEN 'Cover (Live)'
-              WHEN s.is_cover THEN 'Cover (Studio)'
-              WHEN s.is_live THEN 'Original / Non-Cover (Live)'
-              ELSE 'Original / Non-Cover (Studio)'
-            END AS version_category,
-            s.is_cover,
-            s.is_live,
-            s.is_instrumental,
-            s.is_medley,
-            s.is_karaoke,
-            af.spotify_tempo AS tempo,
-            af.spotify_energy AS energy,
-            af.spotify_valence AS valence,
-            af.spotify_danceability AS danceability,
-            af.spotify_acousticness AS acousticness,
-            af.spotify_key AS musical_key,
-            af.spotify_mode AS musical_mode
-          FROM `{{ render(vars.project_id) }}.{{ render(vars.enriched_ds) }}.sat_track_musicbrainz` s
-          LEFT JOIN rec_artists ra ON ra.recording_id = s.recording_id
-          LEFT JOIN `{{ render(vars.project_id) }}.{{ render(vars.sp_raw) }}.fact_track_audio_features` af
-            ON af.track_id = s.track_id
-          WHERE s.work_mbid IS NOT NULL;
+  - id: build_mart_works_summary
+    type: io.kestra.plugin.gcp.bigquery.Query
+    projectId: "{{ render(vars.project_id) }}"
+    location: "{{ render(vars.location) }}"
+    sql: |
+      DROP TABLE IF EXISTS `{{ render(vars.project_id) }}.{{ render(vars.sp_marts) }}.mart_mb_works_summary`;
+      CREATE OR REPLACE TABLE `{{ render(vars.project_id) }}.{{ render(vars.sp_marts) }}.mart_mb_works_summary`
+      CLUSTER BY inferred_cover_tracks_count, work_mbid AS
+      WITH canonical_track_work AS (
+        -- Deduplicate 1:N ISRC->recording collisions to 1 canonical recording per (work_mbid, track_id)
+        SELECT
+          s.*,
+          ROW_NUMBER() OVER (
+            PARTITION BY s.work_mbid, s.track_id
+            ORDER BY
+              CASE WHEN s.recording_disambiguation IS NOT NULL THEN 0 ELSE 1 END ASC,
+              ABS(COALESCE(s.spotify_duration_ms, 0) - COALESCE(s.recording_length_ms, s.spotify_duration_ms, 0)) ASC,
+              COALESCE(s.recording_rating_count, 0) DESC,
+              s.effective_recording_year ASC NULLS LAST,
+              s.recording_mbid ASC
+          ) AS rn_track_rec
+        FROM `{{ render(vars.project_id) }}.{{ render(vars.sp_enriched) }}.sat_track_musicbrainz` s
+        WHERE s.work_mbid IS NOT NULL
+      ),
+      dedup_sat AS (
+        SELECT * EXCEPT(rn_track_rec)
+        FROM canonical_track_work
+        WHERE rn_track_rec = 1
+      ),
+      work_creators AS (
+        SELECT
+          law.entity1 AS work_id,
+          ARRAY_AGG(DISTINCT a.id) AS creator_artist_ids,
+          ARRAY_AGG(DISTINCT IF(lt.name = 'premiere', a.id, NULL) IGNORE NULLS) AS premiere_artist_ids,
+          STRING_AGG(DISTINCT IF(lt.name IN ('composer', 'writer'), a.name, NULL), ', ' ORDER BY IF(lt.name IN ('composer', 'writer'), a.name, NULL)) AS composers,
+          STRING_AGG(DISTINCT IF(lt.name IN ('lyricist', 'writer'), a.name, NULL), ', ' ORDER BY IF(lt.name IN ('lyricist', 'writer'), a.name, NULL)) AS lyricists,
+          STRING_AGG(DISTINCT IF(lt.name IN ('translator', 'arranger'), CONCAT(a.name, ' (', lt.name, ')'), NULL), ', ') AS adapters_arrangers,
+          STRING_AGG(DISTINCT CONCAT(a.name, ' (', lt.name, ')'), '; ' ORDER BY CONCAT(a.name, ' (', lt.name, ')')) AS creators_list
+        FROM `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.l_artist_work` law
+        JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.artist` a
+          ON a.id = law.entity0
+        JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.link` l
+          ON l.id = law.link
+        JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.link_type` lt
+          ON lt.id = l.link_type
+        GROUP BY law.entity1
+      ),
+      work_iswcs AS (
+        SELECT
+          work AS work_id,
+          MIN(TRIM(iswc)) AS primary_iswc,
+          STRING_AGG(DISTINCT TRIM(iswc), ', ' ORDER BY TRIM(iswc)) AS all_iswcs
+        FROM `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.iswc`
+        GROUP BY work
+      ),
+      work_langs AS (
+        SELECT
+          wl.work AS work_id,
+          STRING_AGG(DISTINCT lang.name, ', ' ORDER BY lang.name) AS work_languages
+        FROM `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.work_language` wl
+        JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.language` lang
+          ON lang.id = wl.language
+        GROUP BY wl.work
+      ),
+      track_artists_agg AS (
+        SELECT
+          bta.track_id,
+          ARRAY_AGG(DISTINCT da.spotify_name IGNORE NULLS ORDER BY da.spotify_name) AS sp_artist_names,
+          STRING_AGG(DISTINCT da.spotify_name, ', ' ORDER BY da.spotify_name) AS artists_str,
+          ARRAY_AGG(DISTINCT a_mb.id IGNORE NULLS) AS mb_artist_ids
+        FROM (SELECT DISTINCT track_id FROM dedup_sat) dt
+        JOIN `{{ render(vars.project_id) }}.{{ render(vars.sp_raw) }}.bridge_track_artists` bta
+          ON bta.track_id = dt.track_id
+        JOIN `{{ render(vars.project_id) }}.{{ render(vars.sp_raw) }}.dim_artists` da
+          ON da.id = bta.artist_id
+        LEFT JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.artist` a_mb
+          ON LOWER(TRIM(a_mb.name)) = LOWER(TRIM(da.spotify_name))
+        GROUP BY bta.track_id
+      ),
+      candidate_recordings AS (
+        SELECT
+          s.work_id,
+          s.work_mbid,
+          s.work_title,
+          s.work_type,
+          s.recording_mbid,
+          s.recording_disambiguation,
+          REGEXP_EXTRACT(IFNULL(s.recording_disambiguation, ''), r'\b((?:19|20)\d{2}-\d{2}-\d{2})\b') AS exact_session_date,
+          s.spotify_id,
+          s.spotify_name,
+          taa.artists_str,
+          s.effective_recording_year,
+          s.spotify_popularity,
+          s.is_live,
+          s.is_karaoke,
+          s.is_medley,
+          EXISTS(
+            SELECT 1
+            FROM UNNEST(IFNULL(taa.mb_artist_ids, [])) aid
+            WHERE aid IN UNNEST(IFNULL(wc.creator_artist_ids, []))
+          ) AS is_work_creator,
+          EXISTS(
+            SELECT 1
+            FROM UNNEST(IFNULL(taa.mb_artist_ids, [])) aid
+            WHERE aid IN UNNEST(IFNULL(wc.premiere_artist_ids, []))
+          ) AS is_premiere_artist,
+          ROW_NUMBER() OVER (
+            PARTITION BY s.work_mbid
+            ORDER BY
+              CASE WHEN s.is_karaoke OR s.is_medley THEN 1 ELSE 0 END ASC,
+              CASE WHEN REGEXP_CONTAINS(LOWER(IFNULL(s.recording_disambiguation, '')), r'first recording|original') THEN 0 ELSE 1 END ASC,
+              CASE WHEN EXISTS(
+                SELECT 1 FROM UNNEST(IFNULL(taa.mb_artist_ids, [])) aid
+                WHERE aid IN UNNEST(IFNULL(wc.premiere_artist_ids, []))
+              ) THEN 0 ELSE 1 END ASC,
+              s.effective_recording_year ASC NULLS LAST,
+              s.is_live ASC,
+              CASE WHEN EXISTS(
+                SELECT 1 FROM UNNEST(IFNULL(taa.mb_artist_ids, [])) aid
+                WHERE aid IN UNNEST(IFNULL(wc.creator_artist_ids, []))
+              ) THEN 0 ELSE 1 END ASC,
+              s.spotify_popularity DESC NULLS LAST,
+              s.recording_mbid ASC
+          ) AS rn_original
+        FROM dedup_sat s
+        LEFT JOIN work_creators wc ON wc.work_id = s.work_id
+        LEFT JOIN track_artists_agg taa ON taa.track_id = s.track_id
+      ),
+      canonical_originals AS (
+        SELECT
+          work_mbid,
+          recording_mbid AS original_recording_mbid,
+          artists_str AS original_artists,
+          exact_session_date AS original_session_date,
+          spotify_id AS original_spotify_id,
+          spotify_name AS original_track_name,
+          effective_recording_year AS original_year,
+          spotify_popularity AS original_popularity
+        FROM candidate_recordings
+        WHERE rn_original = 1
+      ),
+      classified_tracks AS (
+        SELECT
+          s.work_id,
+          s.work_mbid,
+          s.work_title,
+          s.work_type,
+          s.track_id,
+          s.recording_mbid,
+          s.effective_recording_year,
+          s.is_cover AS mb_is_cover,
+          s.is_live,
+          s.is_instrumental,
+          COALESCE(
+            s.recording_mbid = co.original_recording_mbid
+            OR (
+              co.original_session_date IS NOT NULL
+              AND REGEXP_EXTRACT(IFNULL(s.recording_disambiguation, ''), r'\b((?:19|20)\d{2}-\d{2}-\d{2})\b') = co.original_session_date
+              AND LOWER(IFNULL(taa.artists_str, '')) = LOWER(IFNULL(co.original_artists, ''))
+            ),
+            FALSE
+          ) AS is_inferred_original
+        FROM dedup_sat s
+        JOIN canonical_originals co ON co.work_mbid = s.work_mbid
+        LEFT JOIN track_artists_agg taa ON taa.track_id = s.track_id
+      )
+      SELECT
+        ct.work_mbid,
+        ANY_VALUE(ct.work_title) AS work_title,
+        ANY_VALUE(ct.work_type) AS work_type,
+        ANY_VALUE(wi.primary_iswc) AS primary_iswc,
+        ANY_VALUE(wi.all_iswcs) AS all_iswcs,
+        ANY_VALUE(wl.work_languages) AS work_languages,
+        ANY_VALUE(wc.composers) AS composers,
+        ANY_VALUE(wc.lyricists) AS lyricists,
+        ANY_VALUE(wc.adapters_arrangers) AS adapters_arrangers,
+        ANY_VALUE(wc.creators_list) AS creators_list,
+        ANY_VALUE(co.original_recording_mbid) AS original_recording_mbid,
+        ANY_VALUE(co.original_spotify_id) AS original_spotify_id,
+        ANY_VALUE(co.original_track_name) AS original_track_name,
+        ANY_VALUE(co.original_artists) AS original_artists,
+        ANY_VALUE(co.original_year) AS original_year,
+        ANY_VALUE(co.original_popularity) AS original_popularity,
+        COUNT(DISTINCT ct.track_id) AS total_spotify_tracks,
+        COUNT(DISTINCT ct.recording_mbid) AS total_mb_recordings,
+        COUNT(DISTINCT IF(COALESCE(ct.is_inferred_original, FALSE), ct.track_id, NULL)) AS inferred_original_tracks_count,
+        COUNT(DISTINCT IF(NOT COALESCE(ct.is_inferred_original, FALSE), ct.track_id, NULL)) AS inferred_cover_tracks_count,
+        COUNT(DISTINCT IF(COALESCE(ct.mb_is_cover, FALSE), ct.track_id, NULL)) AS mb_flagged_cover_tracks_count,
+        COUNT(DISTINCT IF(COALESCE(ct.is_live, FALSE), ct.track_id, NULL)) AS live_tracks_count,
+        COUNT(DISTINCT IF(COALESCE(ct.is_instrumental, FALSE), ct.track_id, NULL)) AS instrumental_tracks_count,
+        MIN(ct.effective_recording_year) AS earliest_year,
+        MAX(ct.effective_recording_year) AS latest_year
+      FROM classified_tracks ct
+      JOIN canonical_originals co ON co.work_mbid = ct.work_mbid
+      LEFT JOIN work_creators wc ON wc.work_id = ct.work_id
+      LEFT JOIN work_iswcs wi ON wi.work_id = ct.work_id
+      LEFT JOIN work_langs wl ON wl.work_id = ct.work_id
+      GROUP BY ct.work_mbid;
 
-      # Mart C: Artist Cover vs. Original Production Ranking
-      - id: mart_mb_artist_cover_profile
-        type: io.kestra.plugin.gcp.bigquery.Query
-        projectId: "{{ render(vars.project_id) }}"
-        location: "EU"
-        sql: |
-          CREATE OR REPLACE TABLE `{{ render(vars.project_id) }}.{{ render(vars.mart_ds) }}.mart_mb_artist_cover_profile` AS
-          SELECT
-            a.gid AS artist_mbid,
-            a.name AS artist_name,
-            atype.name AS artist_type,
-            ar.name AS artist_country,
-            COUNT(DISTINCT s.work_mbid) AS distinct_works_performed,
-            COUNT(DISTINCT IF(s.is_cover, s.work_mbid, NULL)) AS distinct_works_covered,
-            COUNT(DISTINCT IF(NOT s.is_cover, s.work_mbid, NULL)) AS distinct_original_works,
-            ROUND(
-              SAFE_DIVIDE(
-                COUNT(DISTINCT IF(s.is_cover, s.work_mbid, NULL)),
-                COUNT(DISTINCT s.work_mbid)
-              ) * 100, 1
-            ) AS cover_ratio_pct,
-            MAX(s.spotify_popularity) AS max_track_popularity
-          FROM `{{ render(vars.project_id) }}.{{ render(vars.enriched_ds) }}.sat_track_musicbrainz` s
-          JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.recording` r ON r.id = s.recording_id
-          JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.artist_credit_name` acn ON acn.artist_credit = r.artist_credit
-          JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.artist` a ON a.id = acn.artist
-          LEFT JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.artist_type` atype ON atype.id = a.type
-          LEFT JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.area` ar ON ar.id = a.area
-          WHERE s.work_mbid IS NOT NULL
-          GROUP BY 1, 2, 3, 4
-          HAVING distinct_works_performed >= 5;
+  - id: build_mart_work_versions_detail
+    type: io.kestra.plugin.gcp.bigquery.Query
+    projectId: "{{ render(vars.project_id) }}"
+    location: "{{ render(vars.location) }}"
+    sql: |
+      DROP TABLE IF EXISTS `{{ render(vars.project_id) }}.{{ render(vars.sp_marts) }}.mart_mb_work_versions_detail`;
+      CREATE OR REPLACE TABLE `{{ render(vars.project_id) }}.{{ render(vars.sp_marts) }}.mart_mb_work_versions_detail`
+      CLUSTER BY work_mbid, is_inferred_original, popularity AS
+      WITH canonical_track_work AS (
+        SELECT
+          s.*,
+          ROW_NUMBER() OVER (
+            PARTITION BY s.work_mbid, s.track_id
+            ORDER BY
+              CASE WHEN s.recording_disambiguation IS NOT NULL THEN 0 ELSE 1 END ASC,
+              ABS(COALESCE(s.spotify_duration_ms, 0) - COALESCE(s.recording_length_ms, s.spotify_duration_ms, 0)) ASC,
+              COALESCE(s.recording_rating_count, 0) DESC,
+              s.effective_recording_year ASC NULLS LAST,
+              s.recording_mbid ASC
+          ) AS rn_track_rec
+        FROM `{{ render(vars.project_id) }}.{{ render(vars.sp_enriched) }}.sat_track_musicbrainz` s
+        WHERE s.work_mbid IS NOT NULL
+      ),
+      dedup_sat AS (
+        SELECT * EXCEPT(rn_track_rec)
+        FROM canonical_track_work
+        WHERE rn_track_rec = 1
+      ),
+      rec_artists AS (
+        SELECT
+          r.gid AS recording_mbid,
+          STRING_AGG(CONCAT(a.name, IFNULL(acn.join_phrase, '')), '' ORDER BY acn.position) AS performing_artists,
+          ANY_VALUE(ar.name) AS artist_country,
+          ANY_VALUE(atype.name) AS artist_type
+        FROM `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.recording` r
+        JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.artist_credit_name` acn
+          ON acn.artist_credit = r.artist_credit
+        JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.artist` a
+          ON a.id = acn.artist
+        LEFT JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.area` ar
+          ON ar.id = a.area
+        LEFT JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.artist_type` atype
+          ON atype.id = a.type
+        WHERE r.gid IN (SELECT DISTINCT recording_mbid FROM dedup_sat)
+        GROUP BY r.gid
+      ),
+      rec_credits_summary AS (
+        SELECT
+          recording_mbid,
+          STRING_AGG(DISTINCT IF(role = 'producer', artist_name, NULL), ', ') AS producers,
+          STRING_AGG(DISTINCT IF(role IN ('arranger', 'instrument arranger', 'conductor'), CONCAT(artist_name, ' (', role, ')'), NULL), ', ') AS arrangers_conductors,
+          STRING_AGG(
+            DISTINCT IF(
+              role IN ('instrument', 'vocal'),
+              CONCAT(artist_name, IF(ARRAY_LENGTH(attributes) > 0, CONCAT(' [', ARRAY_TO_STRING(attributes, ', '), ']'), ' [vocal]')),
+              NULL
+            ),
+            '; '
+            LIMIT 15
+          ) AS featured_performers_instruments,
+          COUNT(*) AS studio_credits_count
+        FROM `{{ render(vars.project_id) }}.{{ render(vars.sp_marts) }}.mart_mb_recording_credits`
+        GROUP BY recording_mbid
+      ),
+      version_flags AS (
+        SELECT
+          s.*,
+          ws.work_title AS canonical_work_title,
+          ws.original_recording_mbid,
+          ws.original_artists,
+          ra.performing_artists,
+          ra.artist_country,
+          ra.artist_type,
+          rcs.producers,
+          rcs.arrangers_conductors,
+          rcs.featured_performers_instruments,
+          COALESCE(rcs.studio_credits_count, 0) AS studio_credits_count,
+          COALESCE(
+            s.recording_mbid = ws.original_recording_mbid
+            OR (
+              REGEXP_EXTRACT(IFNULL(s.recording_disambiguation, ''), r'\b((?:19|20)\d{2}-\d{2}-\d{2})\b') IS NOT NULL
+              AND LOWER(IFNULL(ra.performing_artists, '')) = LOWER(IFNULL(ws.original_artists, ''))
+              AND s.effective_recording_year = ws.original_year
+            ),
+            FALSE
+          ) AS is_inferred_original
+        FROM dedup_sat s
+        JOIN `{{ render(vars.project_id) }}.{{ render(vars.sp_marts) }}.mart_mb_works_summary` ws
+          ON ws.work_mbid = s.work_mbid
+        LEFT JOIN rec_artists ra
+          ON ra.recording_mbid = s.recording_mbid
+        LEFT JOIN rec_credits_summary rcs
+          ON rcs.recording_mbid = s.recording_mbid
+      )
+      SELECT
+        vf.work_mbid,
+        vf.canonical_work_title AS work_title,
+        vf.is_inferred_original,
+        NOT vf.is_inferred_original AS is_inferred_cover,
+        CASE
+          WHEN vf.is_inferred_original THEN 'Original Recording'
+          WHEN vf.is_karaoke THEN 'Karaoke'
+          WHEN vf.is_medley THEN 'Medley'
+          WHEN vf.is_live AND vf.is_instrumental THEN 'Live Instrumental Cover'
+          WHEN vf.is_live THEN 'Live Cover'
+          WHEN vf.is_instrumental THEN 'Instrumental Cover'
+          WHEN vf.is_acappella THEN 'A Cappella Cover'
+          WHEN vf.is_demo THEN 'Demo'
+          ELSE 'Studio Cover'
+        END AS version_category,
+        vf.is_cover AS mb_is_cover_flag,
+        vf.is_live,
+        vf.is_instrumental,
+        vf.is_medley,
+        vf.is_karaoke,
+        vf.track_id,
+        vf.spotify_id,
+        vf.spotify_name AS track_name,
+        vf.matched_isrc AS isrc,
+        vf.recording_mbid,
+        vf.recording_title,
+        vf.recording_disambiguation,
+        vf.performing_artists,
+        vf.artist_country,
+        vf.artist_type,
+        vf.producers,
+        vf.arrangers_conductors,
+        vf.featured_performers_instruments,
+        vf.studio_credits_count,
+        vf.effective_recording_year AS performance_year,
+        vf.first_release_year,
+        vf.link_begin_year,
+        vf.spotify_popularity AS popularity,
+        ROUND(vf.spotify_duration_ms / 1000.0, 2) AS duration_sec,
+        af.spotify_tempo AS tempo,
+        af.spotify_energy AS energy,
+        af.spotify_valence AS valence,
+        af.spotify_danceability AS danceability,
+        af.spotify_acousticness AS acousticness,
+        af.spotify_key AS musical_key,
+        af.spotify_mode AS musical_mode
+      FROM version_flags vf
+      LEFT JOIN `{{ render(vars.project_id) }}.{{ render(vars.sp_raw) }}.fact_track_audio_features` af
+        ON af.track_id = vf.track_id;
+
+  - id: build_mart_artist_cover_profile
+    type: io.kestra.plugin.gcp.bigquery.Query
+    projectId: "{{ render(vars.project_id) }}"
+    location: "{{ render(vars.location) }}"
+    sql: |
+      DROP TABLE IF EXISTS `{{ render(vars.project_id) }}.{{ render(vars.sp_marts) }}.mart_mb_artist_cover_profile`;
+      CREATE OR REPLACE TABLE `{{ render(vars.project_id) }}.{{ render(vars.sp_marts) }}.mart_mb_artist_cover_profile`
+      CLUSTER BY total_works_performed, artist_mbid AS
+      WITH artist_versions AS (
+        SELECT
+          a.gid AS artist_mbid,
+          a.name AS artist_name,
+          atype.name AS artist_type,
+          ar.name AS artist_country,
+          vd.work_mbid,
+          vd.is_inferred_original,
+          vd.is_inferred_cover,
+          vd.is_live,
+          vd.popularity
+        FROM `{{ render(vars.project_id) }}.{{ render(vars.sp_marts) }}.mart_mb_work_versions_detail` vd
+        JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.recording` r
+          ON r.gid = vd.recording_mbid
+        JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.artist_credit_name` acn
+          ON acn.artist_credit = r.artist_credit
+        JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.artist` a
+          ON a.id = acn.artist
+        LEFT JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.artist_type` atype
+          ON atype.id = a.type
+        LEFT JOIN `{{ render(vars.project_id) }}.{{ render(vars.mb_raw) }}.area` ar
+          ON ar.id = a.area
+      )
+      SELECT
+        artist_mbid,
+        ANY_VALUE(artist_name) AS artist_name,
+        ANY_VALUE(artist_type) AS artist_type,
+        ANY_VALUE(artist_country) AS artist_country,
+        COUNT(DISTINCT work_mbid) AS total_works_performed,
+        COUNT(DISTINCT IF(is_inferred_original, work_mbid, NULL)) AS original_works_count,
+        COUNT(DISTINCT IF(is_inferred_cover, work_mbid, NULL)) AS covered_works_count,
+        ROUND(
+          SAFE_DIVIDE(
+            COUNT(DISTINCT IF(is_inferred_cover, work_mbid, NULL)) * 100.0,
+            COUNT(DISTINCT work_mbid)
+          ),
+          2
+        ) AS cover_ratio_pct,
+        COUNTIF(is_live) AS live_performances_count,
+        MAX(popularity) AS max_track_popularity
+      FROM artist_versions
+      GROUP BY artist_mbid
+      HAVING COUNT(DISTINCT work_mbid) >= 5;
