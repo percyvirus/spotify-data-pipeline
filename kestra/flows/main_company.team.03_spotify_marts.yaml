@@ -1,0 +1,38 @@
+id: 03_spotify_marts
+namespace: company.team
+description: Builds all Spotify descriptive analytical marts on BigQuery or PostgreSQL.
+
+inputs:
+  - id: backend
+    type: SELECT
+    values: ["bigquery", "postgres"]
+    defaults: "bigquery"
+
+variables:
+  docker_network: "spotify-data-pipeline_default"
+
+tasks:
+  - id: build_spotify_marts
+    type: io.kestra.plugin.scripts.shell.Commands
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      image: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+      networkMode: "{{ render(vars.docker_network) }}"
+      volumes:
+        - "{{ envs.project_dir }}/scripts:/app/scripts:ro"
+        - "{{ envs.gcloud_dir }}:/root/.config/gcloud:ro"
+    env:
+      GCP_PROJECT_ID: "{{ kv('GCP_PROJECT_ID') }}"
+      BQ_DATASET: "{{ kv('GCP_DATASET') }}"
+      GOOGLE_APPLICATION_CREDENTIALS: "/root/.config/gcloud/application_default_credentials.json"
+      POSTGRES_HOST: "{{ kv('POSTGRES_HOST') }}"
+      POSTGRES_PORT: "{{ kv('POSTGRES_PORT') }}"
+      POSTGRES_DB: "{{ kv('POSTGRES_DB') }}"
+      POSTGRES_USER: "{{ kv('POSTGRES_USER') }}"
+      POSTGRES_PASSWORD: "{{ kv('POSTGRES_PASSWORD') }}"
+    commands:
+      - |
+        cd /app && uv run \
+          --with google-cloud-bigquery \
+          --with "psycopg[binary]" \
+          scripts/build_spotify_marts.py --backend {{ inputs.backend }}

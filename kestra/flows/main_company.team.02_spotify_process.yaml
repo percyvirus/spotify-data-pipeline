@@ -1,0 +1,64 @@
+id: 02_spotify_process
+namespace: company.team
+description: Unified PySpark Star Schema ETL for Spotify (supports BigQuery or PostgreSQL, and dev / works_covers / full dataset tiers).
+
+inputs:
+  - id: backend
+    type: SELECT
+    values: ["bigquery", "postgres"]
+    defaults: "bigquery"
+
+  - id: dataset_tier
+    type: SELECT
+    values: ["dev", "works_covers", "full"]
+    defaults: "works_covers"
+
+  - id: include_playlists
+    type: BOOLEAN
+    defaults: false
+    description: Include playlist tables (~1.7B rows) when dataset_tier is 'full'.
+
+  - id: local_dataset_dir
+    type: STRING
+    defaults: "/Volumes/PERCYVIRUS/DATASETS/metadata_datasets/spotify-dev-dataset"
+    description: Host path to local Parquet directory (used when backend = postgres).
+
+  - id: use_external_tablespace
+    type: BOOLEAN
+    defaults: false
+    description: Move loaded PostgreSQL tables to /mnt/local_storage/pg_external_tablespace.
+
+variables:
+  docker_network: "spotify-data-pipeline_default"
+
+tasks:
+  - id: run_spotify_pyspark_etl
+    type: io.kestra.plugin.scripts.shell.Commands
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      image: python:3.12-bookworm
+      networkMode: "{{ render(vars.docker_network) }}"
+      volumes:
+        - "{{ envs.project_dir }}/scripts:/app/scripts:ro"
+        - "{{ envs.gcloud_dir }}:/root/.config/gcloud:ro"
+        - "{{ inputs.local_dataset_dir }}:/data:ro"
+    env:
+      GCP_PROJECT_ID: "{{ kv('GCP_PROJECT_ID') }}"
+      GCS_BUCKET_NAME: "{{ kv('GCS_BUCKET_NAME') }}"
+      BQ_DATASET: "{{ kv('GCP_DATASET') }}"
+      GOOGLE_APPLICATION_CREDENTIALS: "/root/.config/gcloud/application_default_credentials.json"
+      LOCAL_DATA_PATH: "/data"
+      POSTGRES_HOST: "{{ kv('POSTGRES_HOST') }}"
+      POSTGRES_PORT: "{{ kv('POSTGRES_PORT') }}"
+      POSTGRES_DB: "{{ kv('POSTGRES_DB') }}"
+      POSTGRES_USER: "{{ kv('POSTGRES_USER') }}"
+      POSTGRES_PASSWORD: "{{ kv('POSTGRES_PASSWORD') }}"
+    commands:
+      - apt-get update && apt-get install -y --no-install-recommends default-jre-headless
+      - pip install --no-cache-dir pyspark==3.5.3 "psycopg[binary]"
+      - |
+        python /app/scripts/process_spotify_data.py \
+          --backend {{ inputs.backend }} \
+          --dataset-tier {{ inputs.dataset_tier }} \
+          {% if inputs.include_playlists %}--include-playlists{% endif %} \
+          {% if inputs.use_external_tablespace %}--use-external-tablespace{% endif %}

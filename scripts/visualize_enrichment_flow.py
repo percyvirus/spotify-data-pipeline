@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 Visualizes the 4-stage Spotify x MusicBrainz enrichment pipeline in the terminal
 for any given ISRC:
@@ -15,6 +14,7 @@ import argparse
 import os
 import re
 import sys
+
 from google.cloud import bigquery
 
 

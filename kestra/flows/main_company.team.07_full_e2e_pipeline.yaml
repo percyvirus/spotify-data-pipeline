@@ -1,0 +1,117 @@
+id: 07_full_e2e_pipeline
+namespace: company.team
+description: End-to-End Pipeline for Spotify + MusicBrainz Works & Covers across BigQuery or PostgreSQL.
+
+inputs:
+  - id: backend
+    type: SELECT
+    values: ["bigquery", "postgres"]
+    defaults: "bigquery"
+
+  - id: run_spotify_ingest
+    type: BOOLEAN
+    defaults: false
+    description: Download and upload the Spotify catalog Parquet files to GCS (Stage 01).
+
+  - id: run_spotify_load
+    type: BOOLEAN
+    defaults: false
+    description: Load the Spotify Star Schema tables into BigQuery or PostgreSQL (Stage 02).
+
+  - id: run_spotify_marts
+    type: BOOLEAN
+    defaults: true
+    description: Build the 15 Spotify descriptive analytical marts (Stage 03).
+
+  - id: run_musicbrainz_ingest
+    type: BOOLEAN
+    defaults: false
+    description: Ingest MetaBrainz fullexport dumps into BigQuery and/or PostgreSQL (Stage 05).
+
+  - id: mb_dump_tag
+    type: STRING
+    required: false
+    description: Optional MetaBrainz fullexport tag. Leave empty for LATEST.
+
+  - id: mb_skip_download
+    type: BOOLEAN
+    defaults: false
+    description: Set to true if MusicBrainz dumps are already cached locally.
+
+tasks:
+  - id: step_0_ensure_kv
+    type: io.kestra.plugin.core.flow.Subflow
+    namespace: company.team
+    flowId: 00_gcp_kv_setup
+    wait: true
+    transmitFailed: true
+
+  - id: step_1_ingest_spotify_gcs
+    type: io.kestra.plugin.core.flow.If
+    condition: "{{ inputs.run_spotify_ingest }}"
+    then:
+      - id: call_01_spotify_ingest
+        type: io.kestra.plugin.core.flow.Subflow
+        namespace: company.team
+        flowId: 01_spotify_ingest
+        wait: true
+        transmitFailed: true
+
+  - id: step_2_process_spotify
+    type: io.kestra.plugin.core.flow.If
+    condition: "{{ inputs.run_spotify_load }}"
+    then:
+      - id: branch_spotify_load_backend
+        type: io.kestra.plugin.core.flow.If
+        condition: "{{ inputs.backend == 'bigquery' }}"
+        then:
+          - id: call_02_process_gcs
+            type: io.kestra.plugin.core.flow.Subflow
+            namespace: company.team
+            flowId: 02_spotify_process_gcs
+            wait: true
+            transmitFailed: true
+        else:
+          - id: call_02_process_local
+            type: io.kestra.plugin.core.flow.Subflow
+            namespace: company.team
+            flowId: 02_spotify_process_local_full
+            wait: true
+            transmitFailed: true
+
+  - id: step_3_spotify_marts
+    type: io.kestra.plugin.core.flow.If
+    condition: "{{ inputs.run_spotify_marts }}"
+    then:
+      - id: call_03_spotify_marts
+        type: io.kestra.plugin.core.flow.Subflow
+        namespace: company.team
+        flowId: 03_spotify_marts
+        inputs:
+          backend: "{{ inputs.backend }}"
+        wait: true
+        transmitFailed: true
+
+  - id: step_4_ingest_musicbrainz
+    type: io.kestra.plugin.core.flow.If
+    condition: "{{ inputs.run_musicbrainz_ingest }}"
+    then:
+      - id: call_05_mb_ingest
+        type: io.kestra.plugin.core.flow.Subflow
+        namespace: company.team
+        flowId: 05_musicbrainz_ingest
+        inputs:
+          backend: "{{ inputs.backend }}"
+          dump_tag: "{{ inputs.mb_dump_tag ?? '' }}"
+          skip_download: "{{ inputs.mb_skip_download }}"
+        wait: true
+        transmitFailed: true
+
+  - id: step_5_enrich_and_build_marts
+    type: io.kestra.plugin.core.flow.Subflow
+    namespace: company.team
+    flowId: 06_musicbrainz_enrichment
+    inputs:
+      backend: "{{ inputs.backend }}"
+    wait: true
+    transmitFailed: true

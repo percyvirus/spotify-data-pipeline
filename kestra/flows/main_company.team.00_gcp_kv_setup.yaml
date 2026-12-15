@@ -6,12 +6,12 @@ tasks:
   - id: set_gcp_project_id
     type: io.kestra.plugin.core.kv.Set
     key: GCP_PROJECT_ID
-    value: spotify-data-pipeline-513809
+    value: spotify-mb-works-covers
 
   - id: set_gcs_bucket_name
     type: io.kestra.plugin.core.kv.Set
     key: GCS_BUCKET_NAME
-    value: spotify-datalake-spotify-data-pipeline-513809
+    value: spotify-datalake-spotify-mb-works-covers
 
   - id: set_gcp_dataset
     type: io.kestra.plugin.core.kv.Set
@@ -23,11 +23,11 @@ tasks:
     key: GCP_LOCATION
     value: EU
 
-  # --- Postgres Configuration (Data Destination) ---
+  # --- Postgres Configuration (Single Instance: spotify_db) ---
   - id: set_postgres_host
     type: io.kestra.plugin.core.kv.Set
     key: POSTGRES_HOST
-    value: host.docker.internal
+    value: spotify_db
 
   - id: set_postgres_port
     type: io.kestra.plugin.core.kv.Set
