@@ -192,7 +192,7 @@ def main() -> None:
 
     processed = 0
     for rel_path, expected_size in sorted(kaggle_state.items()):
-        local_target = os.path.join(args.local_dir, rel_path) if use_local else os.path.join(args.staging_dir, "out", rel_path)
+        local_target = (os.path.join(args.local_dir, rel_path) if use_local else os.path.join(f"{args.staging_dir}_out", rel_path))
         local_ok = (not args.force) and (local_state.get(rel_path) == expected_size)
         gcs_ok = (not args.force) and (gcs_state.get(rel_path) == expected_size)
 
@@ -220,8 +220,9 @@ def main() -> None:
         processed += 1
 
     shutil.rmtree(args.staging_dir, ignore_errors=True)
+    if not use_local:
+        shutil.rmtree(f"{args.staging_dir}_out", ignore_errors=True)
     print(f"\nIngestion complete! Synchronized {processed} file(s).", flush=True)
-
 
 if __name__ == "__main__":
     main()
