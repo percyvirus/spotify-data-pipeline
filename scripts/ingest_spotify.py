@@ -30,6 +30,7 @@ WORKS_COVERS_ALLOWLIST = {
     "spotify_clean_parquet/track_artists.parquet",
     "spotify_clean_audio_features_parquet/track_audio_features.parquet",
     "spotify_artist_redirects.json",
+    "spotify_clean_track_files_parquet/track_files.parquet",
 }
 
 

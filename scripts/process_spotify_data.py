@@ -40,6 +40,41 @@ RAW_KAGGLE_PATHS = {
     "playlist_tracks": "spotify_clean_playlists_parquet/playlist_tracks.parquet",
 }
 
+SECONDARY_TABLES = {
+    "fact_track_files",
+    "sat_album_images",
+    "dim_albums",
+    "bridge_artist_albums",
+    "sat_artist_images",
+    "bridge_artist_genres",
+    "dim_artist_redirects",
+    "dim_playlists",
+    "sat_playlist_images",
+    "fact_playlist_tracks",
+}
+
+
+def ensure_postgres_tablespace(args: argparse.Namespace) -> bool:
+    if args.backend != "postgres" or not args.use_external_tablespace or not args.external_tablespace_dir:
+        return False
+
+    import psycopg
+
+    dsn = f"postgresql://{args.pg_user}:{args.pg_password}@{args.pg_host}:{args.pg_port}/{args.pg_db}"
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
+            cur.execute("SELECT 1 FROM pg_tablespace WHERE spcname = 'external_space';")
+            if cur.fetchone() is not None:
+                return True
+            if os.path.isdir(args.external_tablespace_dir):
+                try:
+                    cur.execute(f"CREATE TABLESPACE external_space LOCATION '{args.external_tablespace_dir}';")
+                    print(f"[PostgreSQL] Created tablespace 'external_space' at {args.external_tablespace_dir}.", flush=True)
+                    return True
+                except Exception as exc:
+                    print(f"[WARN] Could not create 'external_space' ({exc}). Using default storage.", flush=True)
+    return False
 
 def generate_uuid_from_rowid(column_name: str):
     hash_col = md5(col(column_name).cast("string"))
@@ -101,7 +136,7 @@ def resolve_input_uri(key: str, args: argparse.Namespace) -> str:
     return os.path.join(args.local_data_path, rel_path)
 
 
-def write_table(df: DataFrame, table_name: str, loaded_tables: set[str], args: argparse.Namespace) -> None:
+def write_table(df: DataFrame, table_name: str, loaded_tables: set[str], args: argparse.Namespace, has_external_space: bool = False) -> None:
     if table_name in args.skip_tables:
         print(f"[SKIP] {table_name} (in --skip-tables)", flush=True)
         return
@@ -120,7 +155,9 @@ def write_table(df: DataFrame, table_name: str, loaded_tables: set[str], args: a
             .save()
         )
     else:
-        jdbc_url = f"jdbc:postgresql://{args.pg_host}:{args.pg_port}/{args.pg_db}?reWriteBatchedInserts=true"
+        target_ts = "external_space" if (has_external_space and table_name in SECONDARY_TABLES) else "pg_default"
+        jdbc_url = (f"jdbc:postgresql://{args.pg_host}:{args.pg_port}/{args.pg_db}?reWriteBatchedInserts=true&options=-c%20default_tablespace%3D{target_ts}"
+        )
         jdbc_props = {
             "user": args.pg_user,
             "password": args.pg_password,
@@ -129,7 +166,7 @@ def write_table(df: DataFrame, table_name: str, loaded_tables: set[str], args: a
             "isolationLevel": "NONE",
             "truncate": "true",
         }
-        print(f"[PostgreSQL] Writing public.{table_name}...", flush=True)
+        print(f"[PostgreSQL] Writing public.{table_name} (tablespace={target_ts})...", flush=True)
         (
             df.coalesce(args.pg_write_partitions)
             .write.jdbc(url=jdbc_url, table=table_name, mode="overwrite", properties=jdbc_props)
@@ -139,41 +176,15 @@ def write_table(df: DataFrame, table_name: str, loaded_tables: set[str], args: a
     print(f"  -> Finished {table_name} in {(time.time() - t0) / 60:.2f} min.", flush=True)
 
 
-def optimize_postgres_storage_and_indexes(loaded_tables: set[str], args: argparse.Namespace) -> None:
+def optimize_postgres_storage_and_indexes(loaded_tables: set[str], args: argparse.Namespace, has_external_space: bool) -> None:
     import psycopg
 
     dsn = f"postgresql://{args.pg_user}:{args.pg_password}@{args.pg_host}:{args.pg_port}/{args.pg_db}"
-    print(f"[PostgreSQL] Applying extensions, tablespace routing, PKs & indexes on {args.pg_db}...", flush=True)
+    print(f"[PostgreSQL] Applying PKs & indexes on {args.pg_db} (external_space={has_external_space})...", flush=True)
 
     with psycopg.connect(dsn, autocommit=True) as conn:
         with conn.cursor() as cur:
             cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
-
-            has_external_space = False
-            if args.use_external_tablespace and args.external_tablespace_dir:
-                cur.execute("SELECT 1 FROM pg_tablespace WHERE spcname = 'external_space';")
-                has_external_space = cur.fetchone() is not None
-                if not has_external_space and os.path.isdir(args.external_tablespace_dir):
-                    try:
-                        cur.execute(f"CREATE TABLESPACE external_space LOCATION '{args.external_tablespace_dir}';")
-                        has_external_space = True
-                        print("[INFO] Created tablespace 'external_space'.", flush=True)
-                    except Exception as exc:
-                        print(f"[WARN] Could not create 'external_space' ({exc}). Using default storage.", flush=True)
-
-            if has_external_space:
-                secondary_tables = [
-                    "fact_track_files",
-                    "sat_album_images",
-                    "dim_albums",
-                    "bridge_artist_albums",
-                    "sat_artist_images",
-                    "bridge_artist_genres",
-                    "dim_artist_redirects",
-                ]
-                for tbl in secondary_tables:
-                    if tbl in loaded_tables:
-                        cur.execute(f"ALTER TABLE {tbl} SET TABLESPACE external_space;")
 
             ts_pk = "USING INDEX TABLESPACE external_space" if has_external_space else ""
             ts_idx = "TABLESPACE external_space" if has_external_space else ""
@@ -216,6 +227,7 @@ def optimize_postgres_storage_and_indexes(loaded_tables: set[str], args: argpars
 
 def run_etl(args: argparse.Namespace) -> None:
     spark = build_spark_session(args)
+    has_external_space = ensure_postgres_tablespace(args)
     loaded_tables: set[str] = set()
 
     # 1. Core 10 Star Schema Tables (used by dev, works_covers, and full)
@@ -224,7 +236,7 @@ def run_etl(args: argparse.Namespace) -> None:
         generate_uuid_from_rowid("rowid").alias("id"),
         col("available_markets").alias("spotify_available_markets"),
     )
-    write_table(dim_markets, "dim_markets", loaded_tables, args)
+    write_table(dim_markets, "dim_markets", loaded_tables, args, has_external_space)
 
     df_artists = spark.read.parquet(resolve_input_uri("artists", args))
     dim_artists = df_artists.select(
@@ -235,7 +247,7 @@ def run_etl(args: argparse.Namespace) -> None:
         col("followers_total").cast("long").alias("spotify_followers_total"),
         col("popularity").cast("integer").alias("spotify_popularity"),
     )
-    write_table(dim_artists, "dim_artists", loaded_tables, args)
+    write_table(dim_artists, "dim_artists", loaded_tables, args, has_external_space)
 
     df_albums = spark.read.parquet(resolve_input_uri("albums", args))
     dim_albums = df_albums.select(
@@ -255,7 +267,7 @@ def run_etl(args: argparse.Namespace) -> None:
         col("total_tracks").cast("integer").alias("spotify_total_tracks"),
         col("external_id_amgid").alias("spotify_amgid"),
     )
-    write_table(dim_albums, "dim_albums", loaded_tables, args)
+    write_table(dim_albums, "dim_albums", loaded_tables, args, has_external_space)
 
     df_tracks = spark.read.parquet(resolve_input_uri("tracks", args))
     dim_tracks = df_tracks.select(
@@ -273,7 +285,7 @@ def run_etl(args: argparse.Namespace) -> None:
         col("duration_ms").cast("long").alias("spotify_duration_ms"),
         col("explicit").cast("boolean").alias("spotify_explicit"),
     )
-    write_table(dim_tracks, "dim_tracks", loaded_tables, args)
+    write_table(dim_tracks, "dim_tracks", loaded_tables, args, has_external_space)
 
     tracks_lookup = df_tracks.select(col("id"), col("rowid").alias("track_rowid"))
 
@@ -298,14 +310,14 @@ def run_etl(args: argparse.Namespace) -> None:
         col("liveness").cast("double").alias("spotify_liveness"),
         col("valence").cast("double").alias("spotify_valence"),
     )
-    write_table(fact_track_audio_features, "fact_track_audio_features", loaded_tables, args)
+    write_table(fact_track_audio_features, "fact_track_audio_features", loaded_tables, args, has_external_space)
 
     df_track_artists = spark.read.parquet(resolve_input_uri("track_artists", args))
     bridge_track_artists = df_track_artists.select(
         generate_uuid_from_rowid("track_rowid").alias("track_id"),
         generate_uuid_from_rowid("artist_rowid").alias("artist_id"),
     )
-    write_table(bridge_track_artists, "bridge_track_artists", loaded_tables, args)
+    write_table(bridge_track_artists, "bridge_track_artists", loaded_tables, args, has_external_space)
 
     df_artist_albums = spark.read.parquet(resolve_input_uri("artist_albums", args))
     bridge_artist_albums = df_artist_albums.select(
@@ -315,14 +327,14 @@ def run_etl(args: argparse.Namespace) -> None:
         col("is_implicit_appears_on").cast("boolean").alias("spotify_is_implicit_appears_on"),
         col("index_in_album").cast("integer").alias("spotify_index_in_album"),
     )
-    write_table(bridge_artist_albums, "bridge_artist_albums", loaded_tables, args)
+    write_table(bridge_artist_albums, "bridge_artist_albums", loaded_tables, args, has_external_space)
 
     df_artist_genres = spark.read.parquet(resolve_input_uri("artist_genres", args))
     bridge_artist_genres = df_artist_genres.select(
         generate_uuid_from_rowid("artist_rowid").alias("artist_id"),
         col("genre").alias("spotify_genre"),
     )
-    write_table(bridge_artist_genres, "bridge_artist_genres", loaded_tables, args)
+    write_table(bridge_artist_genres, "bridge_artist_genres", loaded_tables, args, has_external_space)
 
     df_artist_images = spark.read.parquet(resolve_input_uri("artist_images", args))
     sat_artist_images = df_artist_images.select(
@@ -331,7 +343,7 @@ def run_etl(args: argparse.Namespace) -> None:
         col("height").cast("integer").alias("spotify_height"),
         col("url").alias("spotify_url"),
     )
-    write_table(sat_artist_images, "sat_artist_images", loaded_tables, args)
+    write_table(sat_artist_images, "sat_artist_images", loaded_tables, args, has_external_space)
 
     df_album_images = spark.read.parquet(resolve_input_uri("album_images", args))
     sat_album_images = df_album_images.select(
@@ -340,17 +352,17 @@ def run_etl(args: argparse.Namespace) -> None:
         col("height").cast("integer").alias("spotify_height"),
         col("url").alias("spotify_url"),
     )
-    write_table(sat_album_images, "sat_album_images", loaded_tables, args)
+    write_table(sat_album_images, "sat_album_images", loaded_tables, args, has_external_space)
 
     # 2. Extended Tables (track_files & artist_redirects — included in 'dev' if present and in 'full')
-    if args.dataset_tier in ("dev", "full"):
+    if args.dataset_tier in ("dev", "works_covers", "full"):
         try:
             df_redirects = spark.read.option("multiLine", "true").json(resolve_input_uri("redirects", args))
             dim_artist_redirects = df_redirects.filter(col("from_id").isNotNull() & col("to_id").isNotNull()).select(
                 col("from_id").alias("spotify_from_id"),
                 col("to_id").alias("spotify_to_id"),
             )
-            write_table(dim_artist_redirects, "dim_artist_redirects", loaded_tables, args)
+            write_table(dim_artist_redirects, "dim_artist_redirects", loaded_tables, args, has_external_space)
         except Exception as exc:
             print(f"[WARN] Skipping dim_artist_redirects: {exc}", flush=True)
 
@@ -387,7 +399,7 @@ def run_etl(args: argparse.Namespace) -> None:
                 col("content_ratings").alias("spotify_content_ratings"),
                 col("filesize_bytes").cast("long").alias("spotify_filesize_bytes"),
             )
-            write_table(fact_track_files, "fact_track_files", loaded_tables, args)
+            write_table(fact_track_files, "fact_track_files", loaded_tables, args, has_external_space)
         except Exception as exc:
             print(f"[WARN] Skipping fact_track_files: {exc}", flush=True)
 
@@ -409,7 +421,7 @@ def run_etl(args: argparse.Namespace) -> None:
             col("followers_total").cast("long").alias("spotify_followers_total"),
             col("tracks_total").cast("long").alias("spotify_tracks_total"),
         )
-        write_table(dim_playlists, "dim_playlists", loaded_tables, args)
+        write_table(dim_playlists, "dim_playlists", loaded_tables, args, has_external_space)
 
         df_playlist_images = spark.read.parquet(resolve_input_uri("playlist_images", args))
         sat_playlist_images = df_playlist_images.select(
@@ -418,7 +430,7 @@ def run_etl(args: argparse.Namespace) -> None:
             col("height").cast("integer").alias("spotify_height"),
             col("url").alias("spotify_url"),
         )
-        write_table(sat_playlist_images, "sat_playlist_images", loaded_tables, args)
+        write_table(sat_playlist_images, "sat_playlist_images", loaded_tables, args, has_external_space)
 
         df_playlist_tracks = spark.read.parquet(resolve_input_uri("playlist_tracks", args))
         fact_playlist_tracks = df_playlist_tracks.select(
@@ -438,13 +450,13 @@ def run_etl(args: argparse.Namespace) -> None:
             col("artists_name_if_is_local").alias("spotify_artists_name_if_is_local"),
             col("duration_ms_if_is_local").cast("long").alias("spotify_duration_ms_if_is_local"),
         )
-        write_table(fact_playlist_tracks, "fact_playlist_tracks", loaded_tables, args)
+        write_table(fact_playlist_tracks, "fact_playlist_tracks", loaded_tables, args, has_external_space)
 
     spark.stop()
     print("Spark JVM stopped.", flush=True)
 
     if args.backend == "postgres" and loaded_tables and not args.skip_post_sql:
-        optimize_postgres_storage_and_indexes(loaded_tables, args)
+        optimize_postgres_storage_and_indexes(loaded_tables, args, has_external_space)
 
     print(f"ETL completed ({len(loaded_tables)} tables loaded).", flush=True)
 
@@ -466,7 +478,7 @@ def main() -> None:
     parser.add_argument("--local-data-path", default=os.getenv("LOCAL_DATA_PATH", "/data"))
     parser.add_argument("--pg-write-partitions", type=int, default=1)
     parser.add_argument("--use-external-tablespace", action="store_true", default=False)
-    parser.add_argument("--external-tablespace-dir", default=os.getenv("EXTERNAL_TABLESPACE_DIR", "/mnt/hdd_jetson/pg_hdd_tablespace"),)
+    parser.add_argument("--external-tablespace-dir", default=os.getenv("EXTERNAL_TABLESPACE_DIR", ""))
     parser.add_argument("--skip-post-sql", action="store_true", default=False)
     parser.add_argument("--pg-host", default=os.getenv("POSTGRES_HOST", "localhost"))
     parser.add_argument("--pg-port", default=os.getenv("POSTGRES_PORT", "5432"))
