@@ -15,7 +15,7 @@ inputs:
 
   - id: local_dataset_dir
     type: STRING
-    defaults: "/Volumes/PERCYVIRUS/DATASETS/metadata_datasets/spotify-raw"
+    defaults: "{{ envs.local_dataset_dir | default(envs.project_dir ~ '/data/spotify-metadata-by-annas-archive') }}"
     description: Host directory where Parquet files are persisted when destination is 'local' or 'both'.
 
   - id: force
@@ -32,20 +32,21 @@ tasks:
       volumes:
         - "{{ envs.project_dir }}/scripts:/app/scripts:ro"
         - "{{ envs.gcloud_dir }}:/root/.config/gcloud:ro"
-        - "{{ inputs.local_dataset_dir }}:/data/spotify_raw"
+        - "{{ inputs.local_dataset_dir }}:/data/spotify-metadata-by-annas-archive"
     env:
       GCP_PROJECT_ID: "{{ kv('GCP_PROJECT_ID') }}"
       GCS_BUCKET_NAME: "{{ kv('GCS_BUCKET_NAME') }}"
       GOOGLE_APPLICATION_CREDENTIALS: "/root/.config/gcloud/application_default_credentials.json"
       KAGGLE_API_TOKEN: "{{ envs.kaggle_api_token | default('') }}"
-      LOCAL_DATA_PATH: "/data/spotify_raw"
+      LOCAL_DATA_PATH: "/data/spotify-metadata-by-annas-archive"
     commands:
       - |
         cd /app && uv run \
           --with google-cloud-storage \
           --with kaggle \
+          --with six \
           scripts/ingest_spotify.py \
           --destination {{ inputs.destination }} \
           --dataset-tier {{ inputs.dataset_tier }} \
-          --local-dir /data/spotify_raw \
+          --local-dir /data/spotify-metadata-by-annas-archive \
           {% if inputs.force %}--force{% endif %}

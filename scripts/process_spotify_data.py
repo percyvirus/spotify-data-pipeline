@@ -67,6 +67,7 @@ def build_spark_session(args: argparse.Namespace) -> SparkSession:
         .config("spark.memory.fraction", "0.5")
         .config("spark.sql.shuffle.partitions", "256")
         .config("spark.sql.files.maxPartitionBytes", "33554432")
+        .config("spark.ui.showConsoleProgress", "false")
     )
 
     if args.spark_temp_dir:
@@ -124,7 +125,7 @@ def write_table(df: DataFrame, table_name: str, loaded_tables: set[str], args: a
             "user": args.pg_user,
             "password": args.pg_password,
             "driver": "org.postgresql.Driver",
-            "batchsize": "25000",
+            "batchsize": "10000",
             "isolationLevel": "NONE",
             "truncate": "true",
         }
@@ -303,7 +304,7 @@ def run_etl(args: argparse.Namespace) -> None:
     bridge_track_artists = df_track_artists.select(
         generate_uuid_from_rowid("track_rowid").alias("track_id"),
         generate_uuid_from_rowid("artist_rowid").alias("artist_id"),
-    ).dropDuplicates()
+    )
     write_table(bridge_track_artists, "bridge_track_artists", loaded_tables, args)
 
     df_artist_albums = spark.read.parquet(resolve_input_uri("artist_albums", args))
@@ -313,14 +314,14 @@ def run_etl(args: argparse.Namespace) -> None:
         col("is_appears_on").cast("boolean").alias("spotify_is_appears_on"),
         col("is_implicit_appears_on").cast("boolean").alias("spotify_is_implicit_appears_on"),
         col("index_in_album").cast("integer").alias("spotify_index_in_album"),
-    ).dropDuplicates()
+    )
     write_table(bridge_artist_albums, "bridge_artist_albums", loaded_tables, args)
 
     df_artist_genres = spark.read.parquet(resolve_input_uri("artist_genres", args))
     bridge_artist_genres = df_artist_genres.select(
         generate_uuid_from_rowid("artist_rowid").alias("artist_id"),
         col("genre").alias("spotify_genre"),
-    ).dropDuplicates()
+    )
     write_table(bridge_artist_genres, "bridge_artist_genres", loaded_tables, args)
 
     df_artist_images = spark.read.parquet(resolve_input_uri("artist_images", args))
@@ -455,7 +456,7 @@ def main() -> None:
     parser.add_argument("--include-playlists", action="store_true", default=False)
     parser.add_argument("--skip-tables", default=os.getenv("SKIP_TABLES", ""))
     parser.add_argument("--spark-master", default=os.getenv("SPARK_MASTER", "local[2]"))
-    parser.add_argument("--spark-driver-memory", default=os.getenv("SPARK_DRIVER_MEMORY", "5g"))
+    parser.add_argument("--spark-driver-memory", default=os.getenv("SPARK_DRIVER_MEMORY", "2560m"))
     parser.add_argument("--spark-temp-dir", default=os.getenv("SPARK_TEMP_DIR", ""))
     # BigQuery / GCS
     parser.add_argument("--project-id", default=os.getenv("GCP_PROJECT_ID", "spotify-mb-works-covers"))
@@ -463,9 +464,9 @@ def main() -> None:
     parser.add_argument("--bq-dataset", default=os.getenv("BQ_DATASET", "spotify_data_raw"))
     # PostgreSQL / Local
     parser.add_argument("--local-data-path", default=os.getenv("LOCAL_DATA_PATH", "/data"))
-    parser.add_argument("--pg-write-partitions", type=int, default=2)
+    parser.add_argument("--pg-write-partitions", type=int, default=1)
     parser.add_argument("--use-external-tablespace", action="store_true", default=False)
-    parser.add_argument("--external-tablespace-dir", default=os.getenv("EXTERNAL_TABLESPACE_DIR", ""))
+    parser.add_argument("--external-tablespace-dir", default=os.getenv("EXTERNAL_TABLESPACE_DIR", "/mnt/hdd_jetson/pg_hdd_tablespace"),)
     parser.add_argument("--skip-post-sql", action="store_true", default=False)
     parser.add_argument("--pg-host", default=os.getenv("POSTGRES_HOST", "localhost"))
     parser.add_argument("--pg-port", default=os.getenv("POSTGRES_PORT", "5432"))

@@ -4,7 +4,7 @@ Downloads Parquet files one-by-one to minimize temporary disk usage, verifies by
 against Kaggle metadata, and skips files that are already synchronized.
 
 Usage:
-    uv run scripts/ingest_spotify.py --destination local --dataset-tier works_covers --local-dir ./data/spotify_raw
+    uv run scripts/ingest_spotify.py --destination local --dataset-tier works_covers --local-dir ./data/spotify-metadata-by-annas-archive
     uv run scripts/ingest_spotify.py --destination gcs --dataset-tier works_covers
     uv run scripts/ingest_spotify.py --destination both --dataset-tier full
 """
@@ -29,6 +29,7 @@ WORKS_COVERS_ALLOWLIST = {
     "spotify_clean_parquet/tracks.parquet",
     "spotify_clean_parquet/track_artists.parquet",
     "spotify_clean_audio_features_parquet/track_audio_features.parquet",
+    "spotify_artist_redirects.json",
 }
 
 
@@ -115,7 +116,7 @@ def download_single_file_from_kaggle(
         file_name=rel_path,
         path=staging_dir,
         force=True,
-        quiet=False,
+        quiet=True,
     )
 
     for entry in os.listdir(staging_dir):
@@ -157,7 +158,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Ingest Spotify dataset from Kaggle to Local Disk and/or GCS.")
     parser.add_argument("--destination", choices=["local", "gcs", "both"], default="gcs")
     parser.add_argument("--dataset-tier", choices=["works_covers", "full"], default="works_covers")
-    parser.add_argument("--local-dir", default=os.getenv("LOCAL_DATA_PATH", "/data/spotify_raw"))
+    parser.add_argument("--local-dir", default=os.getenv("LOCAL_DATA_PATH", "./data/spotify-metadata-by-annas-archive"))
     parser.add_argument("--staging-dir", default="/tmp/spotify_kaggle_staging")
     parser.add_argument("--project-id", default=os.getenv("GCP_PROJECT_ID", "spotify-mb-works-covers"))
     parser.add_argument("--gcs-bucket", default=os.getenv("GCS_BUCKET_NAME", "spotify-datalake-spotify-mb-works-covers"))

@@ -20,13 +20,13 @@ inputs:
 
   - id: local_dataset_dir
     type: STRING
-    defaults: "/Volumes/PERCYVIRUS/DATASETS/metadata_datasets/spotify-dev-dataset"
-    description: Host path to local Parquet directory (used when backend = postgres).
+    defaults: "{{ envs.local_dataset_dir | default(envs.project_dir ~ '/data/spotify-metadata-by-annas-archive') }}"
+    description: Host directory where Parquet files are persisted when destination is 'local' or 'both'.
 
   - id: use_external_tablespace
     type: BOOLEAN
     defaults: false
-    description: Move loaded PostgreSQL tables to /mnt/local_storage/pg_external_tablespace.
+    description: Move loaded PostgreSQL tables to EXTERNAL_TABLESPACE_DIR.
 
 variables:
   docker_network: "spotify-data-pipeline_default"
@@ -42,12 +42,16 @@ tasks:
         - "{{ envs.project_dir }}/scripts:/app/scripts:ro"
         - "{{ envs.gcloud_dir }}:/root/.config/gcloud:ro"
         - "{{ inputs.local_dataset_dir }}:/data:ro"
+        - "{{ envs.spark_temp_dir | default('/tmp/spark-temp') }}:/tmp/spark-temp"
     env:
       GCP_PROJECT_ID: "{{ kv('GCP_PROJECT_ID') }}"
       GCS_BUCKET_NAME: "{{ kv('GCS_BUCKET_NAME') }}"
       BQ_DATASET: "{{ kv('GCP_DATASET') }}"
       GOOGLE_APPLICATION_CREDENTIALS: "/root/.config/gcloud/application_default_credentials.json"
       LOCAL_DATA_PATH: "/data"
+      EXTERNAL_TABLESPACE_DIR: "{{ envs.external_tablespace_dir | default('') }}"
+      SPARK_TEMP_DIR: "/tmp/spark-temp"
+      SPARK_DRIVER_MEMORY: "{{ envs.spark_driver_memory | default('2560m') }}"
       POSTGRES_HOST: "{{ kv('POSTGRES_HOST') }}"
       POSTGRES_PORT: "{{ kv('POSTGRES_PORT') }}"
       POSTGRES_DB: "{{ kv('POSTGRES_DB') }}"
