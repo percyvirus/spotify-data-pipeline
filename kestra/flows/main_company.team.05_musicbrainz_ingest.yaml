@@ -1,5 +1,5 @@
 id: 05_musicbrainz_ingest
-namespace: main_company.team
+namespace: company.team
 
 description: |
   Downloads MetaBrainz fullexport dumps (with resume) and loads the 21 core tables into

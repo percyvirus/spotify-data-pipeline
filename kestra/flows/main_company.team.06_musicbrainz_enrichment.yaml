@@ -1,5 +1,5 @@
 id: 06_musicbrainz_enrichment
-namespace: main_company.team
+namespace: company.team
 
 description: |
   Orchestrates the unified Python enrichment pipeline (scripts/run_musicbrainz_enrichment.py)
