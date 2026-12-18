@@ -76,6 +76,20 @@ def ensure_postgres_tablespace(args: argparse.Namespace) -> bool:
                     print(f"[WARN] Could not create 'external_space' ({exc}). Using default storage.", flush=True)
     return False
 
+def get_existing_tables(args: argparse.Namespace) -> set[str]:
+    if args.backend == "bigquery":
+        from google.cloud import bigquery
+        client = bigquery.Client(project=args.project_id)
+        dataset_ref = f"{args.project_id}.{args.bq_dataset}"
+        return {t.table_id for t in client.list_tables(dataset_ref)}
+    else:
+        import psycopg
+        dsn = f"postgresql://{args.pg_user}:{args.pg_password}@{args.pg_host}:{args.pg_port}/{args.pg_db}"
+        with psycopg.connect(dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'public';")
+                return {row[0] for row in cur.fetchall()}
+
 def generate_uuid_from_rowid(column_name: str):
     hash_col = md5(col(column_name).cast("string"))
     uuid_str = concat_ws(
@@ -113,8 +127,11 @@ def build_spark_session(args: argparse.Namespace) -> SparkSession:
         builder = (
             builder.config(
                 "spark.jars.packages",
-                "com.google.cloud.spark:spark-bigquery-with-dependencies_2.12:0.36.1,"
-                "com.google.cloud.bigdataoss:gcs-connector:hadoop3-2.2.20",
+                "com.google.cloud.spark:spark-bigquery-with-dependencies_2.12:0.36.1",
+            )
+            .config(
+                "spark.jars",
+                "https://storage.googleapis.com/hadoop-lib/gcs/gcs-connector-hadoop3-latest.jar",
             )
             .config("spark.hadoop.fs.gs.impl", "com.google.cloud.hadoop.fs.gcs.GoogleHadoopFileSystem")
             .config("spark.hadoop.fs.AbstractFileSystem.gs.impl", "com.google.cloud.hadoop.fs.gcs.GoogleHadoopFS")
@@ -139,6 +156,9 @@ def resolve_input_uri(key: str, args: argparse.Namespace) -> str:
 def write_table(df: DataFrame, table_name: str, loaded_tables: set[str], args: argparse.Namespace, has_external_space: bool = False) -> None:
     if table_name in args.skip_tables:
         print(f"[SKIP] {table_name} (in --skip-tables)", flush=True)
+        return
+    if not args.overwrite and table_name in args.existing_tables:
+        print(f"[SKIP] {table_name} (already exists and --overwrite is False)", flush=True)
         return
 
     t0 = time.time()
@@ -228,6 +248,9 @@ def optimize_postgres_storage_and_indexes(loaded_tables: set[str], args: argpars
 def run_etl(args: argparse.Namespace) -> None:
     spark = build_spark_session(args)
     has_external_space = ensure_postgres_tablespace(args)
+    args.existing_tables = set() if args.overwrite else get_existing_tables(args)
+    if args.existing_tables:
+        print(f"[INFO] Found {len(args.existing_tables)} existing table(s) (will skip because --overwrite is False).", flush=True)
     loaded_tables: set[str] = set()
 
     # 1. Core 10 Star Schema Tables (used by dev, works_covers, and full)
@@ -367,39 +390,46 @@ def run_etl(args: argparse.Namespace) -> None:
             print(f"[WARN] Skipping dim_artist_redirects: {exc}", flush=True)
 
         try:
-            df_track_files = spark.read.parquet(resolve_input_uri("track_files", args))
-            df_files_joined = df_track_files.join(tracks_lookup, df_track_files.track_id == tracks_lookup.id, "inner")
-            fact_track_files = df_files_joined.select(
-                generate_uuid_from_rowid("rowid").alias("id"),
-                generate_uuid_from_rowid("track_rowid").alias("track_id"),
-                col("track_id").alias("spotify_track_id"),
-                col("filename").alias("spotify_filename"),
-                col("reencoded_kbit_vbr").cast("integer").alias("spotify_reencoded_kbit_vbr"),
-                col("fetched_at").cast("long").alias("spotify_fetched_at"),
-                col("session_country").alias("spotify_session_country"),
-                col("sha256_original").alias("spotify_sha256_original"),
-                col("sha256_with_embedded_meta").alias("spotify_sha256_with_embedded_meta"),
-                col("status").alias("spotify_status"),
-                col("isrc_has_download").cast("boolean").alias("spotify_isrc_has_download"),
-                col("track_popularity").cast("integer").alias("spotify_track_popularity"),
-                col("secondary_priority").cast("double").alias("spotify_secondary_priority"),
-                col("prefixed_ogg_packet").cast("binary").alias("spotify_prefixed_ogg_packet"),
-                col("alternatives").alias("spotify_alternatives"),
-                col("file_id_ogg_vorbis_96").alias("spotify_file_id_ogg_vorbis_96"),
-                col("file_id_ogg_vorbis_160").alias("spotify_file_id_ogg_vorbis_160"),
-                col("file_id_ogg_vorbis_320").alias("spotify_file_id_ogg_vorbis_320"),
-                col("file_id_aac_24").alias("spotify_file_id_aac_24"),
-                col("language_of_performance").alias("spotify_language_of_performance"),
-                col("artist_roles").alias("spotify_artist_roles"),
-                col("has_lyrics").cast("boolean").alias("spotify_has_lyrics"),
-                col("licensor").alias("spotify_licensor"),
-                col("original_title").alias("spotify_original_title"),
-                col("version_title").alias("spotify_version_title"),
-                col("file_id_mp3_96").alias("spotify_file_id_mp3_96"),
-                col("content_ratings").alias("spotify_content_ratings"),
-                col("filesize_bytes").cast("long").alias("spotify_filesize_bytes"),
+            should_skip_files = (
+                "fact_track_files" in args.skip_tables
+                or (not args.overwrite and "fact_track_files" in args.existing_tables)
             )
-            write_table(fact_track_files, "fact_track_files", loaded_tables, args, has_external_space)
+            if should_skip_files:
+                print("[SKIP] fact_track_files (already exists or in --skip-tables)", flush=True)
+            else:
+                df_track_files = spark.read.parquet(resolve_input_uri("track_files", args))
+                df_files_joined = df_track_files.join(tracks_lookup, df_track_files.track_id == tracks_lookup.id, "inner")
+                fact_track_files = df_files_joined.select(
+                    generate_uuid_from_rowid("rowid").alias("id"),
+                    generate_uuid_from_rowid("track_rowid").alias("track_id"),
+                    col("track_id").alias("spotify_track_id"),
+                    col("filename").alias("spotify_filename"),
+                    col("reencoded_kbit_vbr").cast("integer").alias("spotify_reencoded_kbit_vbr"),
+                    col("fetched_at").cast("long").alias("spotify_fetched_at"),
+                    col("session_country").alias("spotify_session_country"),
+                    col("sha256_original").alias("spotify_sha256_original"),
+                    col("sha256_with_embedded_meta").alias("spotify_sha256_with_embedded_meta"),
+                    col("status").alias("spotify_status"),
+                    col("isrc_has_download").cast("boolean").alias("spotify_isrc_has_download"),
+                    col("track_popularity").cast("integer").alias("spotify_track_popularity"),
+                    col("secondary_priority").cast("double").alias("spotify_secondary_priority"),
+                    col("prefixed_ogg_packet").cast("binary").alias("spotify_prefixed_ogg_packet"),
+                    col("alternatives").alias("spotify_alternatives"),
+                    col("file_id_ogg_vorbis_96").alias("spotify_file_id_ogg_vorbis_96"),
+                    col("file_id_ogg_vorbis_160").alias("spotify_file_id_ogg_vorbis_160"),
+                    col("file_id_ogg_vorbis_320").alias("spotify_file_id_ogg_vorbis_320"),
+                    col("file_id_aac_24").alias("spotify_file_id_aac_24"),
+                    col("language_of_performance").alias("spotify_language_of_performance"),
+                    col("artist_roles").alias("spotify_artist_roles"),
+                    col("has_lyrics").cast("boolean").alias("spotify_has_lyrics"),
+                    col("licensor").alias("spotify_licensor"),
+                    col("original_title").alias("spotify_original_title"),
+                    col("version_title").alias("spotify_version_title"),
+                    col("file_id_mp3_96").alias("spotify_file_id_mp3_96"),
+                    col("content_ratings").alias("spotify_content_ratings"),
+                    col("filesize_bytes").cast("long").alias("spotify_filesize_bytes"),
+                )
+                write_table(fact_track_files, "fact_track_files", loaded_tables, args, has_external_space)
         except Exception as exc:
             print(f"[WARN] Skipping fact_track_files: {exc}", flush=True)
 
@@ -485,6 +515,7 @@ def main() -> None:
     parser.add_argument("--pg-db", default=os.getenv("POSTGRES_DB", "spotify_db"))
     parser.add_argument("--pg-user", default=os.getenv("POSTGRES_USER", "root"))
     parser.add_argument("--pg-password", default=os.getenv("POSTGRES_PASSWORD", "root"))
+    parser.add_argument("--overwrite", action="store_true", default=False, help="Overwrite existing tables in destination (default: skip tables that already exist).",)
     args = parser.parse_args()
 
     args.skip_tables = {t.strip() for t in args.skip_tables.split(",") if t.strip()}

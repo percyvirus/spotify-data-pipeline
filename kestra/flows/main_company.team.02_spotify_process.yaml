@@ -27,6 +27,11 @@ inputs:
     type: BOOLEAN
     defaults: false
     description: Move loaded PostgreSQL tables to EXTERNAL_TABLESPACE_DIR.
+  
+  - id: overwrite
+    type: BOOLEAN
+    defaults: false
+    description: Overwrite existing tables in BigQuery/PostgreSQL if they already exist.
 
 variables:
   docker_network: "spotify-data-pipeline_default"
@@ -59,10 +64,11 @@ tasks:
       POSTGRES_PASSWORD: "{{ kv('POSTGRES_PASSWORD') }}"
     commands:
       - apt-get update && apt-get install -y --no-install-recommends default-jre-headless
-      - pip install --no-cache-dir pyspark==3.5.3 "psycopg[binary]"
+      - pip install --no-cache-dir pyspark==3.5.3 "psycopg[binary]" google-cloud-bigquery
       - |
         python /app/scripts/process_spotify_data.py \
           --backend {{ inputs.backend }} \
           --dataset-tier {{ inputs.dataset_tier }} \
           {% if inputs.include_playlists %}--include-playlists{% endif %} \
-          {% if inputs.use_external_tablespace %}--use-external-tablespace{% endif %}
+          {% if inputs.use_external_tablespace %}--use-external-tablespace{% endif %} \
+          {% if inputs.overwrite %}--overwrite{% endif %}
