@@ -96,6 +96,26 @@ tasks:
     commands:
       - cd /app && uv run --with google-cloud-bigquery --with psycopg2-binary scripts/run_musicbrainz_enrichment.py --backend {{ inputs.backend }} --step versions_detail
 
+  - id: build_mart_csi_dataset
+    type: io.kestra.plugin.scripts.shell.Commands
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      image: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+      networkMode: "{{ render(vars.docker_network) }}"
+      volumes:
+        - "{{ envs.project_dir }}/scripts:/app/scripts:ro"
+        - "{{ envs.project_dir }}/pyproject.toml:/app/pyproject.toml:ro"
+        - "{{ envs.gcloud_dir }}:/root/.config/gcloud:ro"
+    env:
+      GCP_PROJECT_ID: "{{ render(vars.project_id) }}"
+      POSTGRES_HOST: "spotify_db"
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: "spotify_db"
+      POSTGRES_USER: "root"
+      POSTGRES_PASSWORD: "root"
+    commands:
+      - cd /app && uv run --with google-cloud-bigquery --with psycopg2-binary scripts/run_musicbrainz_enrichment.py --backend {{ inputs.backend }} --step csi_dataset
+  
   - id: build_mart_artist_cover_profile
     type: io.kestra.plugin.scripts.shell.Commands
     taskRunner:

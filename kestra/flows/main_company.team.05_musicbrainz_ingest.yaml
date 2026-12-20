@@ -51,6 +51,7 @@ tasks:
       POSTGRES_PASSWORD: "root"
       PG_MB_RAW_SCHEMA: "musicbrainz_raw"
     commands:
+      - apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && rm -rf /var/lib/apt/lists/*
       - |
         cd /app && uv run \
           --with "psycopg[binary]" \

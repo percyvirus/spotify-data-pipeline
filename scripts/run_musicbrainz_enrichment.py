@@ -3,11 +3,11 @@ Unified Spotify x MusicBrainz Enrichment & Data Mart Builder.
 Supports both Google BigQuery and PostgreSQL backends from a single source of truth.
 
 Builds 5 tables:
-  1. sat_track_musicbrainz         (ISRC -> recording -> work master satellite)
-  2. mart_mb_recording_credits     (Studio personnel & instrumentation per recording)
-  3. mart_mb_works_summary         (Work-level canonical original & mutually exclusive counts)
-  4. mart_mb_work_versions_detail  (Grouped 1:1 per work+recording with audio & fallback IDs)
-  5. mart_mb_artist_cover_profile  (Artist repertoire & cover ratio metrics)
+1. sat_track_musicbrainz         (ISRC -> recording -> work master satellite)
+2. mart_mb_recording_credits     (Studio personnel & instrumentation per recording)
+3. mart_mb_works_summary         (Work-level canonical original & mutually exclusive counts)
+4. mart_mb_work_versions_detail  (Grouped 1:1 per work+recording with audio & fallback IDs)
+5. mart_mb_artist_cover_profile  (Artist repertoire & cover ratio metrics)
 
 Usage:
     uv run scripts/run_musicbrainz_enrichment.py --backend bigquery --step all
@@ -16,7 +16,6 @@ Usage:
 
 import argparse
 import os
-import sys
 import time
 
 
@@ -63,7 +62,8 @@ def get_bigquery_queries(project_id: str, sp_raw: str, mb_raw: str, sp_enriched:
                 SAFE_CAST(SUBSTR(TRIM(al.spotify_release_date), 1, 4) AS INT64) AS first_release_year
               FROM clean_spotify_tracks st
               LEFT JOIN `{p}.{sp_raw}.dim_albums` al ON al.id = st.album_id
-              JOIN `{p}.{mb_raw}.isrc` i ON UPPER(TRIM(i.isrc)) = st.clean_isrc
+              JOIN `{p}.{mb_raw}.isrc` i
+                ON UPPER(REGEXP_REPLACE(TRIM(i.isrc), r'[^A-Za-z0-9]', '')) = st.clean_isrc
               JOIN `{p}.{mb_raw}.recording` r ON r.id = i.recording
               LEFT JOIN `{p}.{mb_raw}.recording_meta` rm ON rm.id = r.id
             )
@@ -198,6 +198,7 @@ def get_bigquery_queries(project_id: str, sp_raw: str, mb_raw: str, sp_enriched:
                 ARRAY_AGG(DISTINCT spotify_id IGNORE NULLS) AS all_spotify_ids,
                 LOGICAL_OR(is_cover) AS mb_is_cover,
                 LOGICAL_OR(is_live) AS is_live,
+                LOGICAL_OR(is_partial) AS is_partial,
                 LOGICAL_OR(is_instrumental) AS is_instrumental,
                 LOGICAL_OR(is_medley) AS is_medley,
                 LOGICAL_OR(is_karaoke) AS is_karaoke
@@ -254,7 +255,7 @@ def get_bigquery_queries(project_id: str, sp_raw: str, mb_raw: str, sp_enriched:
                 ROW_NUMBER() OVER (
                   PARTITION BY rl.work_mbid
                   ORDER BY
-                    CASE WHEN rl.is_karaoke OR rl.is_medley THEN 1 ELSE 0 END ASC,
+                    CASE WHEN rl.is_karaoke OR rl.is_medley OR rl.is_partial THEN 1 ELSE 0 END ASC,
                     CASE WHEN REGEXP_CONTAINS(LOWER(IFNULL(rl.recording_disambiguation, '')), r'first recording|original') THEN 0 ELSE 1 END ASC,
                     CASE WHEN EXISTS(
                       SELECT 1 FROM UNNEST(IFNULL(ra.mb_artist_ids, [])) aid
@@ -321,6 +322,7 @@ def get_bigquery_queries(project_id: str, sp_raw: str, mb_raw: str, sp_enriched:
               ANY_VALUE(co.original_all_spotify_ids) AS original_all_spotify_ids,
               ANY_VALUE(co.original_track_name) AS original_track_name,
               ANY_VALUE(co.original_artists) AS original_artists,
+              ANY_VALUE(co.original_session_date) AS original_session_date,
               ANY_VALUE(co.original_year) AS original_year,
               ANY_VALUE(co.original_popularity) AS original_popularity,
               COUNT(DISTINCT cr.recording_mbid) AS total_mb_recordings,
@@ -372,11 +374,13 @@ def get_bigquery_queries(project_id: str, sp_raw: str, mb_raw: str, sp_enriched:
                 ANY_VALUE(recording_title) AS recording_title,
                 ANY_VALUE(recording_disambiguation) AS recording_disambiguation,
                 ANY_VALUE(recording_length_ms) AS recording_length_ms,
+                REGEXP_EXTRACT(IFNULL(ANY_VALUE(recording_disambiguation), ''), r'\\b((?:19|20)\\d{{2}}-\\d{{2}}-\\d{{2}})\\b') AS exact_session_date,
                 MIN(effective_recording_year) AS performance_year,
                 MIN(first_release_year) AS first_release_year,
                 MIN(link_begin_year) AS link_begin_year,
                 LOGICAL_OR(is_cover) AS mb_is_cover_flag,
                 LOGICAL_OR(is_live) AS is_live,
+                LOGICAL_OR(is_partial) AS is_partial,
                 LOGICAL_OR(is_instrumental) AS is_instrumental,
                 LOGICAL_OR(is_medley) AS is_medley,
                 LOGICAL_OR(is_karaoke) AS is_karaoke,
@@ -432,6 +436,7 @@ def get_bigquery_queries(project_id: str, sp_raw: str, mb_raw: str, sp_enriched:
                 ws.work_title AS canonical_work_title,
                 ws.original_recording_mbid,
                 ws.original_artists,
+                ws.original_session_date,
                 ra.performing_artists,
                 ra.artist_country,
                 ra.artist_type,
@@ -442,9 +447,9 @@ def get_bigquery_queries(project_id: str, sp_raw: str, mb_raw: str, sp_enriched:
                 COALESCE(
                   rg.recording_mbid = ws.original_recording_mbid
                   OR (
-                    REGEXP_EXTRACT(IFNULL(rg.recording_disambiguation, ''), r'\\b((?:19|20)\\d{{2}}-\\d{{2}}-\\d{{2}})\\b') IS NOT NULL
+                    ws.original_session_date IS NOT NULL
+                    AND rg.exact_session_date = ws.original_session_date
                     AND LOWER(IFNULL(ra.performing_artists, '')) = LOWER(IFNULL(ws.original_artists, ''))
-                    AND rg.performance_year = ws.original_year
                   ),
                   FALSE
                 ) AS is_inferred_original
@@ -465,6 +470,7 @@ def get_bigquery_queries(project_id: str, sp_raw: str, mb_raw: str, sp_enriched:
                 WHEN vf.is_inferred_original THEN 'Original Recording'
                 WHEN vf.is_karaoke THEN 'Karaoke'
                 WHEN vf.is_medley THEN 'Medley'
+                WHEN vf.is_partial THEN 'Partial'
                 WHEN vf.is_live AND vf.is_instrumental THEN 'Live Instrumental Cover'
                 WHEN vf.is_live THEN 'Live Cover'
                 WHEN vf.is_instrumental THEN 'Instrumental Cover'
@@ -474,6 +480,7 @@ def get_bigquery_queries(project_id: str, sp_raw: str, mb_raw: str, sp_enriched:
               END AS version_category,
               vf.mb_is_cover_flag,
               vf.is_live,
+              vf.is_partial,
               vf.is_instrumental,
               vf.is_medley,
               vf.is_karaoke,
@@ -550,6 +557,51 @@ def get_bigquery_queries(project_id: str, sp_raw: str, mb_raw: str, sp_enriched:
             GROUP BY artist_mbid
             HAVING COUNT(DISTINCT work_mbid) >= 5;
         """,
+        "csi_dataset": f"""
+            CREATE OR REPLACE TABLE `{p}.{sp_marts}.mart_mb_csi_dataset` AS
+            WITH eligible_works AS (
+              SELECT
+                ws.work_mbid,
+                CASE
+                  WHEN ws.work_type IS NOT NULL THEN ws.work_type
+                  ELSE p.predicted_type
+                END AS resolved_type,
+                CASE
+                  WHEN ws.work_type IS NOT NULL THEN 'musicbrainz'
+                  ELSE 'ml_predicted'
+                END AS type_source,
+                COALESCE(p.prob_song, IF(ws.work_type = 'Song', 1.0, 0.0)) AS prob_song,
+                COALESCE(
+                  p.prob_classical,
+                  IF(
+                    ws.work_type IN (
+                      'Aria', 'Sonata', 'Concerto', 'Symphony', 'Overture', 'Opera',
+                      'Étude', 'Suite', 'Mass', 'Cantata', 'Quartet', 'Motet',
+                      'Symphonic poem', 'Oratorio', 'Ballet', 'Partita', 'Madrigal'
+                    ),
+                    1.0,
+                    0.0
+                  )
+                ) AS prob_classical
+              FROM `{p}.{sp_marts}.mart_mb_works_summary` ws
+              LEFT JOIN `{p}.{sp_marts}.mart_mb_work_type_predictions` p
+                ON p.work_mbid = ws.work_mbid
+              WHERE ws.inferred_cover_recordings_count >= 1
+                AND COALESCE(ws.work_type, '') NOT IN ('Prose', 'Audio drama', 'Poem', 'Play')
+                AND NOT (ws.work_type IS NULL AND p.predicted_type = 'Spoken')
+                AND LOWER(TRIM(ws.work_title)) NOT IN ('4′33″', "4'33\\"", 'vexations', 'canto ostinato')
+            )
+            SELECT
+              vd.*,
+              ew.resolved_type,
+              ew.type_source,
+              ew.prob_song,
+              ew.prob_classical
+            FROM `{p}.{sp_marts}.mart_mb_work_versions_detail` vd
+            JOIN eligible_works ew ON ew.work_mbid = vd.work_mbid
+            WHERE vd.version_category NOT IN ('Karaoke', 'Medley', 'Partial')
+            QUALIFY COUNTIF(vd.is_inferred_cover) OVER (PARTITION BY vd.work_mbid) >= 1;
+        """,
     }
 
 
@@ -591,7 +643,8 @@ def get_postgres_queries(sp_schema: str, mb_raw_schema: str, out_schema: str) ->
                 NULLIF(SUBSTRING(TRIM(al.spotify_release_date) FROM '^[0-9]{{4}}'), '')::INT AS first_release_year
               FROM clean_spotify_tracks st
               LEFT JOIN {sp_schema}.dim_albums al ON al.id = st.album_id
-              JOIN {mb_raw_schema}.isrc i ON UPPER(TRIM(i.isrc)) = st.clean_isrc
+              JOIN {mb_raw_schema}.isrc i
+                ON UPPER(REGEXP_REPLACE(TRIM(i.isrc), '[^A-Za-z0-9]', '', 'g')) = st.clean_isrc
               JOIN {mb_raw_schema}.recording r ON r.id = i.recording
               LEFT JOIN {mb_raw_schema}.recording_meta rm ON rm.id = r.id
             )
@@ -725,6 +778,7 @@ def get_postgres_queries(sp_schema: str, mb_raw_schema: str, out_schema: str) ->
                 ARRAY_AGG(DISTINCT spotify_id) FILTER (WHERE spotify_id IS NOT NULL) AS all_spotify_ids,
                 BOOL_OR(is_cover) AS mb_is_cover,
                 BOOL_OR(is_live) AS is_live,
+                BOOL_OR(is_partial) AS is_partial,
                 BOOL_OR(is_instrumental) AS is_instrumental,
                 BOOL_OR(is_medley) AS is_medley,
                 BOOL_OR(is_karaoke) AS is_karaoke
@@ -781,7 +835,7 @@ def get_postgres_queries(sp_schema: str, mb_raw_schema: str, out_schema: str) ->
                 ROW_NUMBER() OVER (
                   PARTITION BY rl.work_mbid
                   ORDER BY
-                    CASE WHEN rl.is_karaoke OR rl.is_medley THEN 1 ELSE 0 END ASC,
+                    CASE WHEN rl.is_karaoke OR rl.is_medley OR rl.is_partial THEN 1 ELSE 0 END ASC,
                     CASE WHEN LOWER(COALESCE(rl.recording_disambiguation, '')) ~ '(first recording|original)' THEN 0 ELSE 1 END ASC,
                     CASE WHEN COALESCE(ra.mb_artist_ids, ARRAY[]::INT[]) && COALESCE(wc.premiere_artist_ids, ARRAY[]::INT[]) THEN 0 ELSE 1 END ASC,
                     rl.effective_recording_year ASC NULLS LAST,
@@ -841,6 +895,7 @@ def get_postgres_queries(sp_schema: str, mb_raw_schema: str, out_schema: str) ->
               MAX(co.original_spotify_id) AS original_spotify_id,
               MAX(co.original_track_name) AS original_track_name,
               MAX(co.original_artists) AS original_artists,
+              MAX(co.original_session_date) AS original_session_date,
               MAX(co.original_year) AS original_year,
               MAX(co.original_popularity) AS original_popularity,
               COUNT(DISTINCT cr.recording_mbid) AS total_mb_recordings,
@@ -890,11 +945,13 @@ def get_postgres_queries(sp_schema: str, mb_raw_schema: str, out_schema: str) ->
                 MAX(recording_title) AS recording_title,
                 MAX(recording_disambiguation) AS recording_disambiguation,
                 MAX(recording_length_ms) AS recording_length_ms,
+                SUBSTRING(COALESCE(MAX(recording_disambiguation), '') FROM '\\m((?:19|20)[0-9]{{2}}-[0-9]{{2}}-[0-9]{{2}})\\M') AS exact_session_date,
                 MIN(effective_recording_year) AS performance_year,
                 MIN(first_release_year) AS first_release_year,
                 MIN(link_begin_year) AS link_begin_year,
                 BOOL_OR(is_cover) AS mb_is_cover_flag,
                 BOOL_OR(is_live) AS is_live,
+                BOOL_OR(is_partial) AS is_partial,
                 BOOL_OR(is_instrumental) AS is_instrumental,
                 BOOL_OR(is_medley) AS is_medley,
                 BOOL_OR(is_karaoke) AS is_karaoke,
@@ -945,6 +1002,7 @@ def get_postgres_queries(sp_schema: str, mb_raw_schema: str, out_schema: str) ->
                 ws.work_title AS canonical_work_title,
                 ws.original_recording_mbid,
                 ws.original_artists,
+                ws.original_session_date,
                 ra.performing_artists,
                 ra.artist_country,
                 ra.artist_type,
@@ -955,9 +1013,9 @@ def get_postgres_queries(sp_schema: str, mb_raw_schema: str, out_schema: str) ->
                 COALESCE(
                   rg.recording_mbid = ws.original_recording_mbid
                   OR (
-                    SUBSTRING(COALESCE(rg.recording_disambiguation, '') FROM '\\m((?:19|20)[0-9]{{2}}-[0-9]{{2}}-[0-9]{{2}})\\M') IS NOT NULL
+                    ws.original_session_date IS NOT NULL
+                    AND rg.exact_session_date = ws.original_session_date
                     AND LOWER(COALESCE(ra.performing_artists, '')) = LOWER(COALESCE(ws.original_artists, ''))
-                    AND rg.performance_year = ws.original_year
                   ),
                   FALSE
                 ) AS is_inferred_original
@@ -978,6 +1036,7 @@ def get_postgres_queries(sp_schema: str, mb_raw_schema: str, out_schema: str) ->
                 WHEN vf.is_inferred_original THEN 'Original Recording'
                 WHEN vf.is_karaoke THEN 'Karaoke'
                 WHEN vf.is_medley THEN 'Medley'
+                WHEN vf.is_partial THEN 'Partial'
                 WHEN vf.is_live AND vf.is_instrumental THEN 'Live Instrumental Cover'
                 WHEN vf.is_live THEN 'Live Cover'
                 WHEN vf.is_instrumental THEN 'Instrumental Cover'
@@ -987,6 +1046,7 @@ def get_postgres_queries(sp_schema: str, mb_raw_schema: str, out_schema: str) ->
               END AS version_category,
               vf.mb_is_cover_flag,
               vf.is_live,
+              vf.is_partial,
               vf.is_instrumental,
               vf.is_medley,
               vf.is_karaoke,
@@ -1061,6 +1121,84 @@ def get_postgres_queries(sp_schema: str, mb_raw_schema: str, out_schema: str) ->
             HAVING COUNT(DISTINCT work_mbid) >= 5;
             CREATE UNIQUE INDEX idx_mart_artist_profile_pk ON {out_schema}.mart_mb_artist_cover_profile (artist_mbid);
         """,
+        "csi_dataset": f"""
+            CREATE TABLE IF NOT EXISTS {out_schema}.mart_mb_work_type_predictions (
+              work_mbid UUID,
+              work_title TEXT,
+              original_artists TEXT,
+              predicted_type TEXT,
+              prob_song DOUBLE PRECISION,
+              prob_classical DOUBLE PRECISION,
+              prob_spoken DOUBLE PRECISION,
+              avg_speechiness DOUBLE PRECISION,
+              avg_instrumentalness DOUBLE PRECISION,
+              has_conductor_or_orchestra INT,
+              inferred_cover_recordings_count BIGINT
+            );
+
+            DROP TABLE IF EXISTS {out_schema}.mart_mb_csi_dataset CASCADE;
+            CREATE TABLE {out_schema}.mart_mb_csi_dataset AS
+            WITH eligible_works AS (
+              SELECT
+                ws.work_mbid,
+                CASE
+                  WHEN ws.work_type IS NOT NULL THEN ws.work_type
+                  ELSE p.predicted_type
+                END AS resolved_type,
+                CASE
+                  WHEN ws.work_type IS NOT NULL THEN 'musicbrainz'
+                  WHEN p.predicted_type IS NOT NULL THEN 'ml_predicted'
+                  ELSE 'unclassified'
+                END AS type_source,
+                COALESCE(p.prob_song, CASE WHEN ws.work_type = 'Song' THEN 1.0 ELSE 0.0 END) AS prob_song,
+                COALESCE(
+                  p.prob_classical,
+                  CASE
+                    WHEN ws.work_type IN (
+                      'Aria', 'Sonata', 'Concerto', 'Symphony', 'Overture', 'Opera',
+                      'Étude', 'Suite', 'Mass', 'Cantata', 'Quartet', 'Motet',
+                      'Symphonic poem', 'Oratorio', 'Ballet', 'Partita', 'Madrigal'
+                    ) THEN 1.0
+                    ELSE 0.0
+                  END
+                ) AS prob_classical
+              FROM {out_schema}.mart_mb_works_summary ws
+              LEFT JOIN {out_schema}.mart_mb_work_type_predictions p
+                ON p.work_mbid = ws.work_mbid
+              WHERE ws.inferred_cover_recordings_count >= 1
+                AND COALESCE(ws.work_type, '') NOT IN ('Prose', 'Audio drama', 'Poem', 'Play')
+                AND NOT (ws.work_type IS NULL AND COALESCE(p.predicted_type, '') = 'Spoken')
+                AND LOWER(TRIM(ws.work_title)) NOT IN ('4′33″', '4''33"', 'vexations', 'canto ostinato')
+            ),
+            filtered_versions AS (
+              SELECT
+                vd.*,
+                ew.resolved_type,
+                ew.type_source,
+                ew.prob_song,
+                ew.prob_classical,
+                COUNT(*) FILTER (WHERE vd.is_inferred_cover) OVER (PARTITION BY vd.work_mbid) AS valid_cover_count
+              FROM {out_schema}.mart_mb_work_versions_detail vd
+              JOIN eligible_works ew ON ew.work_mbid = vd.work_mbid
+              WHERE vd.version_category NOT IN ('Karaoke', 'Medley', 'Partial')
+            )
+            SELECT
+              work_mbid, work_title, recording_mbid, recording_title, recording_disambiguation,
+              is_inferred_original, is_inferred_cover, version_category, mb_is_cover_flag,
+              is_live, is_partial, is_instrumental, is_medley, is_karaoke,
+              performing_artists, artist_country, artist_type, producers, arrangers_conductors,
+              featured_performers_instruments, studio_credits_count,
+              performance_year, first_release_year, link_begin_year,
+              spotify_tracks_count, isrcs_str, all_isrcs,
+              best_track_id, best_spotify_id, best_track_name, all_track_ids, all_spotify_ids,
+              max_popularity, duration_sec, tempo, energy, valence, danceability, acousticness,
+              musical_key, musical_mode,
+              resolved_type, type_source, prob_song, prob_classical
+            FROM filtered_versions
+            WHERE valid_cover_count >= 1;
+            CREATE INDEX idx_mart_csi_work ON {out_schema}.mart_mb_csi_dataset (work_mbid);
+            CREATE INDEX idx_mart_csi_type ON {out_schema}.mart_mb_csi_dataset (resolved_type, type_source);
+        """,
     }
 
 
@@ -1072,7 +1210,7 @@ def run_bigquery(args: argparse.Namespace) -> None:
         args.project_id, args.sp_raw, args.mb_raw, args.sp_enriched, args.sp_marts
     )
     steps = (
-        ["ensure_schemas", "sat_track", "recording_credits", "works_summary", "versions_detail", "artist_profile"]
+        ["ensure_schemas", "sat_track", "recording_credits", "works_summary", "versions_detail", "artist_profile", "csi_dataset"]
         if args.step == "all"
         else ["ensure_schemas", args.step]
     )
@@ -1097,18 +1235,17 @@ def run_postgres(args: argparse.Namespace) -> None:
     )
     queries = get_postgres_queries(args.pg_sp_schema, args.pg_mb_raw_schema, args.pg_out_schema)
     steps = (
-        ["ensure_schemas", "sat_track", "recording_credits", "works_summary", "versions_detail", "artist_profile"]
+        ["ensure_schemas", "sat_track", "recording_credits", "works_summary", "versions_detail", "artist_profile", "csi_dataset"]
         if args.step == "all"
         else ["ensure_schemas", args.step]
     )
 
-    with conn:
-        with conn.cursor() as cur:
-            for step in steps:
-                t0 = time.time()
-                print(f"[PostgreSQL] Running step: {step} ...")
-                cur.execute(queries[step])
-                print(f"[PostgreSQL] Completed {step} in {time.time() - t0:.1f}s")
+    with conn, conn.cursor() as cur:
+        for step in steps:
+            t0 = time.time()
+            print(f"[PostgreSQL] Running step: {step} ...")
+            cur.execute(queries[step])
+            print(f"[PostgreSQL] Completed {step} in {time.time() - t0:.1f}s")
 
 
 def main() -> None:
@@ -1116,7 +1253,7 @@ def main() -> None:
     parser.add_argument("--backend", choices=["bigquery", "postgres"], default="bigquery")
     parser.add_argument(
         "--step",
-        choices=["all", "sat_track", "recording_credits", "works_summary", "versions_detail", "artist_profile"],
+        choices=["all", "sat_track", "recording_credits", "works_summary", "versions_detail", "artist_profile", "csi_dataset"],
         default="all",
     )
     # BigQuery options

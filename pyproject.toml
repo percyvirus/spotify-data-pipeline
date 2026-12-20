@@ -18,3 +18,16 @@ dependencies = [
     "six>=1.16.0",
     "tqdm>=4.66.5",
 ]
+
+[project.optional-dependencies]
+ml = [
+    "db-dtypes>=1.9.0",
+    "pyarrow>=26.0.1",
+    "scikit-learn>=1.9.1",
+    "sentence-transformers>=6.3.0",
+]
+
+[dependency-groups]
+dev = [
+    "psycopg2-binary>=2.9.13",
+]

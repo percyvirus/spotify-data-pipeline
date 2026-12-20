@@ -438,7 +438,7 @@ def download_archive_if_needed(url: str, dest_path: str, max_retries: int = 10) 
         print(f"[SKIP] {os.path.basename(dest_path)} already cached ({remote_size / (1024**3):.2f} GB).", flush=True)
         return
 
-    print(f"[DOWNLOAD] Fetching {url} ({remote_size / (1024**3):.2f} GB) with automatic resume...", flush=True)
+    print(f"[DOWNLOAD] Fetching {url} ({remote_size / (1024**3):.2f} GB) with automatic resume...", flush=False)
     start_time = time.time()
 
     for attempt in range(1, max_retries + 1):
