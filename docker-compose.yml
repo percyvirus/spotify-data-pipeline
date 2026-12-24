@@ -68,7 +68,7 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       - kestra_tmp:/tmp/kestra-wd
       - ./scripts:/app/scripts:ro
-      - ./kestra/flows:/app/flows
+      - ./kestra/flows:/app/flows:ro
       - ${HOME}/.config/gcloud:/root/.config/gcloud:ro
     environment:
       JAVA_OPTS: "-Xms512m -Xmx2g"
