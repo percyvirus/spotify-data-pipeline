@@ -44,7 +44,7 @@ def get_bigquery_queries(project_id: str, sp_raw: str, mb_raw: str, sp_enriched:
                 AND LENGTH(REGEXP_REPLACE(TRIM(spotify_isrc), r'[^A-Za-z0-9]', '')) = 12
             ),
             matched_recordings AS (
-              SELECT DISTINCT
+              SELECT
                 st.track_id,
                 st.spotify_id,
                 st.spotify_name,
@@ -625,7 +625,7 @@ def get_postgres_queries(sp_schema: str, mb_raw_schema: str, out_schema: str) ->
                 AND LENGTH(REGEXP_REPLACE(TRIM(spotify_isrc), '[^A-Za-z0-9]', '', 'g')) = 12
             ),
             matched_recordings AS (
-              SELECT DISTINCT
+              SELECT
                 st.track_id,
                 st.spotify_id,
                 st.spotify_name,
@@ -1078,7 +1078,11 @@ def get_postgres_queries(sp_schema: str, mb_raw_schema: str, out_schema: str) ->
               af.spotify_key AS musical_key,
               af.spotify_mode AS musical_mode
             FROM version_flags vf
-            LEFT JOIN {sp_schema}.fact_track_audio_features af ON af.track_id = vf.best_track_id;
+            LEFT JOIN (
+              SELECT DISTINCT ON (track_id) *
+              FROM {sp_schema}.fact_track_audio_features
+              ORDER BY track_id, spotify_null_response ASC NULLS LAST
+            ) af ON af.track_id = vf.best_track_id;
             CREATE INDEX idx_mart_versions_work ON {out_schema}.mart_mb_work_versions_detail (work_mbid);
         """,
         "artist_profile": f"""
@@ -1241,11 +1245,17 @@ def run_postgres(args: argparse.Namespace) -> None:
     )
 
     with conn, conn.cursor() as cur:
+        cur.execute("SET max_parallel_workers_per_gather = 0;")
+        cur.execute("SET work_mem = '512MB';")
         for step in steps:
-            t0 = time.time()
-            print(f"[PostgreSQL] Running step: {step} ...")
-            cur.execute(queries[step])
-            print(f"[PostgreSQL] Completed {step} in {time.time() - t0:.1f}s")
+          t0 = time.time()
+          print(f"[PostgreSQL] Running step: {step} ...", flush=True)
+          if step == "versions_detail":
+              cur.execute("SET enable_nestloop = off;")
+          cur.execute(queries[step])
+          if step == "versions_detail":
+              cur.execute("SET enable_nestloop = on;")
+          print(f"[PostgreSQL] Completed {step} in {time.time() - t0:.1f}s", flush=True)
 
 
 def main() -> None:

@@ -33,6 +33,7 @@ tasks:
       POSTGRES_DB: "spotify_db"
       POSTGRES_USER: "root"
       POSTGRES_PASSWORD: "root"
+      PYTHONUNBUFFERED: "1"
     commands:
       - cd /app && uv run --with google-cloud-bigquery --with psycopg2-binary scripts/run_musicbrainz_enrichment.py --backend {{ inputs.backend }} --step sat_track
 

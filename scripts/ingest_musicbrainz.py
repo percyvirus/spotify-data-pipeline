@@ -438,12 +438,12 @@ def download_archive_if_needed(url: str, dest_path: str, max_retries: int = 10) 
         print(f"[SKIP] {os.path.basename(dest_path)} already cached ({remote_size / (1024**3):.2f} GB).", flush=True)
         return
 
-    print(f"[DOWNLOAD] Fetching {url} ({remote_size / (1024**3):.2f} GB) with automatic resume...", flush=False)
+    print(f"[DOWNLOAD] Fetching {url} ({remote_size / (1024**3):.2f} GB) with automatic resume...", flush=True)
     start_time = time.time()
 
     for attempt in range(1, max_retries + 1):
         cmd = [
-            "curl", "-L", "-C", "-",
+            "curl", "-sS", "-L", "-C", "-",
             "--speed-limit", "10240",
             "--speed-time", "60",
             "--connect-timeout", "30",
