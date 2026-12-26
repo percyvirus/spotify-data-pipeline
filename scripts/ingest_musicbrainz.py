@@ -1,6 +1,6 @@
 """
 Downloads MetaBrainz fullexport dumps (with automatic resume) and loads the
-21 core relational tables into PostgreSQL (schema: musicbrainz_raw) and/or
+23 core relational tables into PostgreSQL (schema: musicbrainz_raw) and/or
 Google Cloud Storage (Parquet) + BigQuery (dataset: musicbrainz_raw).
 
 Usage:
@@ -38,6 +38,8 @@ CORE_TABLES = {
     "l_recording_work",
     "l_artist_recording",
     "l_artist_work",
+    "l_recording_url",
+    "url",
 }
 
 DERIVED_TABLES = {
@@ -279,6 +281,26 @@ CREATE UNLOGGED TABLE work_meta (
     rating SMALLINT,
     rating_count INTEGER
 );
+
+CREATE UNLOGGED TABLE url (
+    id INTEGER NOT NULL,
+    gid UUID NOT NULL,
+    url TEXT NOT NULL,
+    edits_pending INTEGER NOT NULL DEFAULT 0,
+    last_updated TIMESTAMPTZ
+);
+
+CREATE UNLOGGED TABLE l_recording_url (
+    id INTEGER NOT NULL,
+    link INTEGER NOT NULL,
+    entity0 INTEGER NOT NULL,
+    entity1 INTEGER NOT NULL,
+    edits_pending INTEGER NOT NULL DEFAULT 0,
+    last_updated TIMESTAMPTZ,
+    link_order INTEGER NOT NULL DEFAULT 0,
+    entity0_credit TEXT NOT NULL DEFAULT '',
+    entity1_credit TEXT NOT NULL DEFAULT ''
+);
 """
 
 
@@ -315,6 +337,10 @@ CREATE INDEX idx_mb_lar_artist ON l_artist_recording(entity0);
 CREATE INDEX idx_mb_law_work ON l_artist_work(entity1);
 CREATE INDEX idx_mb_law_artist ON l_artist_work(entity0);
 CREATE INDEX idx_mb_link_attr_link ON link_attribute(link);
+
+ALTER TABLE url ADD PRIMARY KEY (id);
+CREATE INDEX idx_mb_lru_rec ON l_recording_url(entity0);
+CREATE INDEX idx_mb_lru_url ON l_recording_url(entity1);
 
 ANALYZE;
 """
@@ -419,6 +445,15 @@ def get_arrow_schemas():
         ]),
         "work_meta": pa.schema([
             ("id", pa.int64()), ("rating", pa.int64()), ("rating_count", pa.int64()),
+        ]),
+        "url": pa.schema([
+            ("id", pa.int64()), ("gid", pa.string()), ("url", pa.string()),
+            ("edits_pending", pa.int64()), ("last_updated", pa.string()),
+        ]),
+        "l_recording_url": pa.schema([
+            ("id", pa.int64()), ("link", pa.int64()), ("entity0", pa.int64()), ("entity1", pa.int64()),
+            ("edits_pending", pa.int64()), ("last_updated", pa.string()), ("link_order", pa.int64()),
+            ("entity0_credit", pa.string()), ("entity1_credit", pa.string()),
         ]),
     }
 
