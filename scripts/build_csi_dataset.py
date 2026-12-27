@@ -7,10 +7,15 @@ Features:
 - Shared audio pool (`csi.audio_pool`): downloads each recording_mbid only once.
 - Automatic reuse: larger datasets reuse already downloaded pool tracks and only
   resolve/download missing recordings.
+- Unified catalog: sources works and candidates from `mb.mart_mb_csi_dataset`.
+- Macro-type balancing (`--classical-ratio`): enforces target proportions between
+  Classical works and Song (Pop/Rock/popular) works.
 - Two-pass yt-dlp downloader: defers HTTP 403 errors to a cooldown pass using an
   alternative player client to distinguish rate limits from DRM-protected videos.
 - Automatic work replacement: if a work exhausts candidates without reaching
-  `--recs-per-work`, another candidate work is pulled until `--num-works` is met.
+  `--recs-per-work`, another candidate work of the same macro_type is pulled.
+- Exact quota trimming: selects exactly `target_classical` + `target_songs`
+  complete works and exactly `recs_per_work` recordings per work.
 - Real audio metadata inspection via ffprobe (codec, sample rate, bitrate, duration).
 - Real-time progress bars via tqdm across probing, resolving, and downloading.
 - Per-dataset reports: manifest.csv, failed_manual.csv, and report.md.
@@ -20,7 +25,8 @@ Usage:
     scripts/build_csi_dataset.py \
     --dataset-name csi_bench_200x10 \
     --num-works 200 \
-    --recs-per-work 10
+    --recs-per-work 10 \
+    --classical-ratio 0.5
 """
 
 from __future__ import annotations
@@ -44,19 +50,19 @@ from psycopg2.extras import RealDictCursor
 from tqdm import tqdm
 from ytmusicapi import YTMusic
 
-DEFAULT_POOL_DIR = "/mnt/hdd_jetson/csi_audio_pool"
-DEFAULT_DATASETS_DIR = "/mnt/hdd_jetson/csi_datasets"
+DEFAULT_POOL_DIR = os.getenv("CSI_AUDIO_POOL_DIR", "/csi_audio_pool")
+DEFAULT_DATASETS_DIR = os.getenv("CSI_DATASETS_DIR", "/csi_datasets")
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 def slugify_work(title: Optional[str], max_len: int = 60) -> str:
-    """Create a filesystem-safe slug for a MusicBrainz work title."""
+    """Create a filesystem-safe slug preserving Unicode letters (e.g. CJK, Cyrillic)."""
     if not title:
         return "unknown_work"
-    text = unicodedata.normalize("NFKD", title).encode("ascii", "ignore").decode("ascii")
-    text = re.sub(r"[^a-zA-Z0-9]+", "_", text).strip("_").lower()
+    text = unicodedata.normalize("NFKC", title).strip()
+    text = re.sub(r"[^\w]+", "_", text, flags=re.UNICODE).strip("_").lower()
     return (text[:max_len].rstrip("_")) or "unknown_work"
 
 
@@ -128,7 +134,7 @@ def get_conn():
 
 
 def ensure_schema(conn) -> None:
-    """Create the global audio pool and per-dataset tracking tables."""
+    """Create or migrate the global audio pool and per-dataset tracking tables."""
     with conn, conn.cursor() as cur:
         cur.execute("""
             CREATE SCHEMA IF NOT EXISTS csi;
@@ -155,6 +161,7 @@ def ensure_schema(conn) -> None:
                 dataset_name TEXT PRIMARY KEY,
                 target_works INT NOT NULL,
                 recs_per_work INT NOT NULL,
+                classical_ratio REAL NOT NULL DEFAULT 0.5,
                 reports_dir TEXT NOT NULL,
                 created_at TIMESTAMPTZ DEFAULT now(),
                 updated_at TIMESTAMPTZ DEFAULT now()
@@ -164,6 +171,7 @@ def ensure_schema(conn) -> None:
                 dataset_name TEXT NOT NULL REFERENCES csi.dataset_runs(dataset_name) ON DELETE CASCADE,
                 work_mbid UUID NOT NULL,
                 recording_mbid UUID NOT NULL REFERENCES csi.audio_pool(recording_mbid) ON DELETE CASCADE,
+                macro_type TEXT,
                 work_title TEXT,
                 artist_name TEXT,
                 is_inferred_original BOOLEAN DEFAULT FALSE,
@@ -173,13 +181,20 @@ def ensure_schema(conn) -> None:
                 selected BOOLEAN NOT NULL DEFAULT TRUE,
                 PRIMARY KEY (dataset_name, recording_mbid)
             );
+
+            -- Safe migrations for existing installations
+            ALTER TABLE csi.dataset_runs ADD COLUMN IF NOT EXISTS classical_ratio REAL NOT NULL DEFAULT 0.5;
+            ALTER TABLE csi.dataset_items ADD COLUMN IF NOT EXISTS macro_type TEXT;
         """)
 
 
-def seed_pool_from_legacy(conn, dataset_name: str, recs_per_work: int) -> None:
-    """Import already downloaded tracks from mb.track_youtube_map into csi.audio_pool."""
+def seed_pool_from_legacy(conn, dataset_name: str) -> None:
+    """
+    Import already downloaded tracks from mb.track_youtube_map into csi.audio_pool
+    and link any matching metadata from the unified catalog (mb.mart_mb_csi_dataset).
+    """
     with conn, conn.cursor() as cur:
-        cur.execute("""
+        cur.execute(r"""
             INSERT INTO csi.audio_pool (
                 recording_mbid, work_mbid, best_spotify_id, youtube_id,
                 match_confidence, download_status, audio_path, file_ext
@@ -192,7 +207,7 @@ def seed_pool_from_legacy(conn, dataset_name: str, recs_per_work: int) -> None:
                 m.match_confidence,
                 'downloaded',
                 m.audio_path,
-                NULLIF(LOWER(SPLIT_PART(REVERSE(m.audio_path), '.', 1)), '')
+                NULLIF(LOWER(SUBSTRING(m.audio_path FROM '\.([^./]+)$')), '')
             FROM mb.track_youtube_map m
             WHERE m.download_status = 'downloaded'
               AND m.audio_path IS NOT NULL
@@ -203,15 +218,23 @@ def seed_pool_from_legacy(conn, dataset_name: str, recs_per_work: int) -> None:
         cur.execute(
             """
             INSERT INTO csi.dataset_items (
-                dataset_name, work_mbid, recording_mbid, work_title,
+                dataset_name, work_mbid, recording_mbid, macro_type, work_title,
                 artist_name, is_inferred_original, is_live, max_popularity, duration_ms, selected
             )
             SELECT DISTINCT ON (m.recording_mbid)
-                %s, m.work_mbid, m.recording_mbid, p.work_title,
-                p.performing_artists, p.is_inferred_original, p.is_live, p.max_popularity,
-                (p.duration_sec * 1000)::INT, TRUE
+                %s,
+                m.work_mbid,
+                m.recording_mbid,
+                COALESCE(d.resolved_type, 'Unknown'),
+                d.work_title,
+                d.performing_artists,
+                d.is_inferred_original,
+                d.is_live,
+                d.max_popularity,
+                (d.duration_sec * 1000)::INT,
+                TRUE
             FROM mb.track_youtube_map m
-            JOIN mb.mart_mb_csi_pilot80 p ON p.recording_mbid = m.recording_mbid
+            JOIN mb.mart_mb_csi_dataset d ON d.recording_mbid = m.recording_mbid
             WHERE m.download_status = 'downloaded'
             ON CONFLICT (dataset_name, recording_mbid) DO NOTHING;
             """,
@@ -256,8 +279,19 @@ def seed_pool_from_legacy(conn, dataset_name: str, recs_per_work: int) -> None:
     )
 
 
-def fetch_new_works(conn, dataset_name: str, min_versions: int, limit: int) -> list[str]:
-    """Select MusicBrainz work_mbids not yet assigned to this dataset, prioritizing pool reuse."""
+def fetch_new_works(
+    conn,
+    dataset_name: str,
+    min_versions: int,
+    limit: int,
+    macro_type: str,
+) -> list[str]:
+    """
+    Select MusicBrainz work_mbids for a specific macro_type ('Classical' or 'Song'),
+    prioritizing works that already have downloaded recordings in `csi.audio_pool`.
+    """
+    if limit <= 0:
+        return []
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -266,21 +300,28 @@ def fetch_new_works(conn, dataset_name: str, min_versions: int, limit: int) -> l
             LEFT JOIN csi.audio_pool ap
               ON ap.recording_mbid = d.recording_mbid
              AND ap.download_status = 'downloaded'
-            WHERE NOT EXISTS (
-                SELECT 1 FROM csi.dataset_items i
-                WHERE i.dataset_name = %s AND i.work_mbid = d.work_mbid
-            )
+            WHERE d.resolved_type = %s
+              AND NOT EXISTS (
+                  SELECT 1 FROM csi.dataset_items i
+                  WHERE i.dataset_name = %s AND i.work_mbid = d.work_mbid
+              )
             GROUP BY d.work_mbid
             HAVING COUNT(d.recording_mbid) >= %s
             ORDER BY COUNT(ap.recording_mbid) DESC, COUNT(d.recording_mbid) DESC
             LIMIT %s;
             """,
-            (dataset_name, min_versions, limit),
+            (macro_type, dataset_name, min_versions, limit),
         )
         return [r[0] for r in cur.fetchall()]
 
 
-def add_work_candidates(conn, dataset_name: str, work_mbid: str, batch_size: int) -> int:
+def add_work_candidates(
+    conn,
+    dataset_name: str,
+    work_mbid: str,
+    batch_size: int,
+    macro_type: Optional[str] = None,
+) -> int:
     """Attach candidate recordings for a work, prioritizing already downloaded pool tracks."""
     with conn, conn.cursor() as cur:
         cur.execute(
@@ -289,6 +330,7 @@ def add_work_candidates(conn, dataset_name: str, work_mbid: str, batch_size: int
                 SELECT
                     d.work_mbid,
                     d.recording_mbid,
+                    COALESCE(%s, d.resolved_type, 'Unknown') AS macro_type,
                     d.work_title,
                     d.best_spotify_id,
                     d.performing_artists,
@@ -320,16 +362,16 @@ def add_work_candidates(conn, dataset_name: str, work_mbid: str, batch_size: int
                 ON CONFLICT (recording_mbid) DO NOTHING
             )
             INSERT INTO csi.dataset_items (
-                dataset_name, work_mbid, recording_mbid, work_title,
+                dataset_name, work_mbid, recording_mbid, macro_type, work_title,
                 artist_name, is_inferred_original, is_live, max_popularity, duration_ms, selected
             )
             SELECT
-                %s, work_mbid, recording_mbid, work_title,
+                %s, work_mbid, recording_mbid, macro_type, work_title,
                 performing_artists, is_inferred_original, is_live, max_popularity, duration_ms, TRUE
             FROM candidates
             ON CONFLICT (dataset_name, recording_mbid) DO NOTHING;
             """,
-            (work_mbid, dataset_name, batch_size, dataset_name),
+            (macro_type, work_mbid, dataset_name, batch_size, dataset_name),
         )
         return cur.rowcount
 
@@ -468,7 +510,12 @@ def save_download_result(conn, rec_mbid: str, status: str, filepath: Optional[st
         )
 
 
-def download_pending(conn, dataset_name: str, pool_dir: Path, cooldown_range=(45.0, 65.0)) -> tuple[int, int]:
+def download_pending(
+    conn,
+    dataset_name: str,
+    pool_dir: Path,
+    pass2_cooldown: float = 45.0,
+) -> tuple[int, int]:
     """Download pending tracks for this dataset in two passes (normal + deferred 403 retry)."""
     with conn.cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute(
@@ -509,9 +556,10 @@ def download_pending(conn, dataset_name: str, pool_dir: Path, cooldown_range=(45
         time.sleep(random.uniform(1.5, 4.0))
 
     if retry_403:
-        cooldown = random.uniform(*cooldown_range)
+        cooldown = max(0.0, pass2_cooldown)
         print(f"  [PASS 2] Cooling down {cooldown:.0f}s before retrying {len(retry_403)} deferred 403 tracks...", flush=True)
-        time.sleep(cooldown)
+        if cooldown > 0:
+            time.sleep(cooldown)
         pbar2 = tqdm(retry_403, desc="Retrying 403 (Pass 2)", unit="audio")
         for idx, r in enumerate(pbar2, start=1):
             status, filepath, err = download_one(r, pool_dir, slow_mode=True)
@@ -531,37 +579,90 @@ def download_pending(conn, dataset_name: str, pool_dir: Path, cooldown_range=(45
 # ---------------------------------------------------------------------------
 # Logical Selection & Reporting
 # ---------------------------------------------------------------------------
-def select_exact_per_work(conn, dataset_name: str, recs_per_work: int) -> int:
-    """Mark at most `recs_per_work` downloaded recordings per work as selected=TRUE."""
+def select_exact_balanced(
+    conn,
+    dataset_name: str,
+    target_classical: int,
+    target_songs: int,
+    recs_per_work: int,
+) -> int:
+    """
+    Mark exactly up to `target_classical` Classical works and `target_songs` Song works
+    that have at least `recs_per_work` downloaded recordings, selecting exactly
+    `recs_per_work` recordings per chosen work.
+    """
     with conn, conn.cursor() as cur:
         cur.execute(
             """
             UPDATE csi.dataset_items SET selected = FALSE WHERE dataset_name = %s;
 
-            WITH ranked AS (
-                SELECT i.recording_mbid,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY i.work_mbid
-                        ORDER BY
-                            i.is_inferred_original DESC,
-                            i.is_live ASC,
-                            ap.match_confidence DESC NULLS LAST,
-                            i.max_popularity DESC NULLS LAST,
-                            i.recording_mbid ASC
-                    ) AS rn
+            WITH complete_works AS (
+                SELECT
+                    i.work_mbid,
+                    COALESCE(MAX(i.macro_type), 'Unknown') AS macro_type,
+                    COUNT(*) FILTER (WHERE i.is_inferred_original) AS orig_count,
+                    MAX(i.max_popularity) AS top_pop
                 FROM csi.dataset_items i
                 JOIN csi.audio_pool ap ON ap.recording_mbid = i.recording_mbid
                 WHERE i.dataset_name = %s
                   AND ap.download_status = 'downloaded'
+                  AND COALESCE(i.macro_type, 'Unknown') IN ('Classical', 'Song')
+                GROUP BY i.work_mbid
+                HAVING COUNT(*) >= %s
+            ),
+            chosen_works AS (
+                SELECT work_mbid
+                FROM (
+                    SELECT
+                        work_mbid,
+                        macro_type,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY macro_type
+                            ORDER BY orig_count DESC, top_pop DESC NULLS LAST, work_mbid ASC
+                        ) AS rn
+                    FROM complete_works
+                ) t
+                WHERE (macro_type = 'Classical' AND rn <= %s)
+                   OR (macro_type = 'Song' AND rn <= %s)
+            ),
+            chosen_recs AS (
+                SELECT recording_mbid
+                FROM (
+                    SELECT
+                        i.recording_mbid,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY i.work_mbid
+                            ORDER BY
+                                i.is_inferred_original DESC,
+                                i.is_live ASC,
+                                ap.match_confidence DESC NULLS LAST,
+                                i.max_popularity DESC NULLS LAST,
+                                i.recording_mbid ASC
+                        ) AS rn
+                    FROM csi.dataset_items i
+                    JOIN csi.audio_pool ap ON ap.recording_mbid = i.recording_mbid
+                    JOIN chosen_works cw ON cw.work_mbid = i.work_mbid
+                    WHERE i.dataset_name = %s
+                      AND ap.download_status = 'downloaded'
+                ) r
+                WHERE rn <= %s
             )
-            UPDATE csi.dataset_items i
+            UPDATE csi.dataset_items di
             SET selected = TRUE
-            FROM ranked r
-            WHERE i.dataset_name = %s
-              AND i.recording_mbid = r.recording_mbid
-              AND r.rn <= %s;
+            FROM chosen_recs cr
+            WHERE di.dataset_name = %s
+              AND di.recording_mbid = cr.recording_mbid;
             """,
-            (dataset_name, dataset_name, dataset_name, recs_per_work),
+            (
+                dataset_name,
+                dataset_name,
+                recs_per_work,
+                target_classical,
+                target_songs,
+                dataset_name,
+                recs_per_work,
+                dataset_name,
+            ),
         )
         cur.execute(
             """
@@ -574,14 +675,22 @@ def select_exact_per_work(conn, dataset_name: str, recs_per_work: int) -> int:
         return cur.fetchone()[0]
 
 
-def generate_reports(conn, dataset_name: str, target_works: int, recs_per_work: int, reports_dir: Path) -> None:
-    """Export manifest.csv, failed_manual.csv, and report.md for the dataset."""
+def generate_reports(
+    conn,
+    dataset_name: str,
+    target_works: int,
+    recs_per_work: int,
+    classical_ratio: float,
+    reports_dir: Path,
+) -> None:
+    """Export manifest.csv (selected=TRUE), failed_manual.csv, and report.md for the dataset."""
     reports_dir.mkdir(parents=True, exist_ok=True)
     with conn.cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute(
             """
             SELECT
                 i.work_mbid::text,
+                i.macro_type,
                 i.work_title,
                 i.recording_mbid::text,
                 i.artist_name,
@@ -604,7 +713,7 @@ def generate_reports(conn, dataset_name: str, target_works: int, recs_per_work: 
             FROM csi.dataset_items i
             JOIN csi.audio_pool ap ON ap.recording_mbid = i.recording_mbid
             WHERE i.dataset_name = %s
-            ORDER BY i.work_mbid, i.selected DESC, ap.download_status, i.recording_mbid;
+            ORDER BY i.macro_type, i.work_mbid, i.selected DESC, ap.download_status, i.recording_mbid;
             """,
             (dataset_name,),
         )
@@ -612,11 +721,12 @@ def generate_reports(conn, dataset_name: str, target_works: int, recs_per_work: 
 
     fieldnames = list(rows[0].keys()) if rows else []
 
+    selected_rows = [r for r in rows if r["selected"] and r["download_status"] == "downloaded"]
     manifest_path = reports_dir / "manifest.csv"
     with open(manifest_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
-        writer.writerows(rows)
+        writer.writerows(selected_rows)
 
     failed_rows = [r for r in rows if r["download_status"] == "failed"]
     failed_path = reports_dir / "failed_manual.csv"
@@ -627,9 +737,11 @@ def generate_reports(conn, dataset_name: str, target_works: int, recs_per_work: 
 
     ok_by_work = Counter()
     fail_by_work = Counter()
+    work_macro = {}
     codec_counts = Counter()
     err_counts = Counter()
     for r in rows:
+        work_macro[r["work_mbid"]] = r["macro_type"] or "Unknown"
         if r["selected"] and r["download_status"] == "downloaded":
             ok_by_work[r["work_mbid"]] += 1
             codec_counts[f"{r['file_ext'] or 'unknown'} ({r['codec'] or 'unknown'})"] += 1
@@ -637,9 +749,10 @@ def generate_reports(conn, dataset_name: str, target_works: int, recs_per_work: 
             fail_by_work[r["work_mbid"]] += 1
             err_counts[r["error_reason"] or "unknown"] += 1
 
-    complete_works = sum(1 for c in ok_by_work.values() if c >= recs_per_work)
+    complete_works = [w for w, c in ok_by_work.items() if c >= recs_per_work]
+    complete_by_macro = Counter(work_macro[w] for w in complete_works)
     incomplete_works = [
-        (w, c, fail_by_work[w]) for w, c in ok_by_work.items() if c < recs_per_work
+        (w, work_macro[w], c, fail_by_work[w]) for w, c in ok_by_work.items() if c < recs_per_work
     ]
 
     report_path = reports_dir / "report.md"
@@ -647,7 +760,9 @@ def generate_reports(conn, dataset_name: str, target_works: int, recs_per_work: 
         f"# Dataset Report: `{dataset_name}`",
         f"- **Generated:** {datetime.now().strftime('%Y-%m-%d %H:%M')}",
         f"- **Target:** {target_works} works x {recs_per_work} recordings = **{target_works * recs_per_work}**",
-        f"- **Complete works (>= {recs_per_work}):** {complete_works}",
+        f"- **Target ratio:** {classical_ratio:.0%} Classical / {1 - classical_ratio:.0%} Song",
+        f"- **Selected complete works (>= {recs_per_work}):** {len(complete_works)} "
+        f"(Classical={complete_by_macro.get('Classical', 0)}, Song={complete_by_macro.get('Song', 0)})",
         f"- **Selected downloaded recordings:** {sum(ok_by_work.values())}",
         f"- **Failed recordings (manual review):** {len(failed_rows)}",
         "",
@@ -657,15 +772,15 @@ def generate_reports(conn, dataset_name: str, target_works: int, recs_per_work: 
         "## Failure Breakdown",
         *([f"- `{k}`: {v}" for k, v in err_counts.most_common()] or ["- None"]),
         "",
-        "## Incomplete Works",
+        "## Incomplete Selected Works",
     ]
     if incomplete_works:
-        lines.append("| work_mbid | downloaded_ok | failed |")
-        lines.append("| :--- | :---: | :---: |")
-        for w, ok_c, fail_c in sorted(incomplete_works, key=lambda x: x[1]):
-            lines.append(f"| `{w}` | {ok_c} | {fail_c} |")
+        lines.append("| work_mbid | macro_type | downloaded_ok | failed |")
+        lines.append("| :--- | :--- | :---: | :---: |")
+        for w, mt, ok_c, fail_c in sorted(incomplete_works, key=lambda x: x[2]):
+            lines.append(f"| `{w}` | {mt} | {ok_c} | {fail_c} |")
     else:
-        lines.append("All works reached the target recording count.")
+        lines.append("All selected works reached the target recording count.")
 
     report_path.write_text("\n".join(lines), encoding="utf-8")
     print(f"\n[REPORTS]\n  Manifest: {manifest_path}\n  Failed:   {failed_path}\n  Summary:  {report_path}")
@@ -679,11 +794,33 @@ def main() -> None:
     parser.add_argument("--dataset-name", required=True, help="Unique dataset identifier")
     parser.add_argument("--num-works", type=int, required=True, help="Target number of complete works")
     parser.add_argument("--recs-per-work", type=int, required=True, help="Target downloaded recordings per work")
+    parser.add_argument(
+        "--classical-ratio",
+        type=float,
+        default=0.5,
+        help="Fraction of works that should be Classical (0.0 to 1.0). Remainder will be Song.",
+    )
     parser.add_argument("--pool-dir", default=DEFAULT_POOL_DIR, help="Shared physical audio pool directory")
     parser.add_argument("--datasets-dir", default=DEFAULT_DATASETS_DIR, help="Directory for dataset manifests/reports")
     parser.add_argument("--max-rounds", type=int, default=4, help="Max replacement/retry rounds")
-    parser.add_argument("--seed-from-legacy", action="store_true", help="Import existing downloaded pilot files into csi.audio_pool")
+    parser.add_argument(
+        "--pass2-cooldown",
+        type=float,
+        default=45.0,
+        help="Cooldown seconds before Pass 2 retry of deferred HTTP 403 tracks.",
+    )
+    parser.add_argument(
+        "--seed-from-legacy",
+        action="store_true",
+        help="Import existing downloaded files from mb.track_youtube_map into csi.audio_pool",
+    )
     args = parser.parse_args()
+
+    if not 0.0 <= args.classical_ratio <= 1.0:
+        raise SystemExit("--classical-ratio must be between 0.0 and 1.0")
+
+    target_classical = round(args.num_works * args.classical_ratio)
+    target_songs = args.num_works - target_classical
 
     pool_dir = Path(args.pool_dir)
     reports_dir = Path(args.datasets_dir) / args.dataset_name
@@ -697,46 +834,58 @@ def main() -> None:
     with conn, conn.cursor() as cur:
         cur.execute(
             """
-            INSERT INTO csi.dataset_runs (dataset_name, target_works, recs_per_work, reports_dir)
-            VALUES (%s, %s, %s, %s)
+            INSERT INTO csi.dataset_runs (dataset_name, target_works, recs_per_work, classical_ratio, reports_dir)
+            VALUES (%s, %s, %s, %s, %s)
             ON CONFLICT (dataset_name) DO UPDATE
             SET target_works = EXCLUDED.target_works,
                 recs_per_work = EXCLUDED.recs_per_work,
+                classical_ratio = EXCLUDED.classical_ratio,
                 reports_dir = EXCLUDED.reports_dir,
                 updated_at = now();
             """,
-            (args.dataset_name, args.num_works, args.recs_per_work, str(reports_dir)),
+            (args.dataset_name, args.num_works, args.recs_per_work, args.classical_ratio, str(reports_dir)),
         )
 
     if args.seed_from_legacy:
-        seed_pool_from_legacy(conn, args.dataset_name, args.recs_per_work)
+        seed_pool_from_legacy(conn, args.dataset_name)
 
     for round_idx in range(1, args.max_rounds + 1):
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT COUNT(*) FROM (
-                    SELECT i.work_mbid
+                SELECT macro_type, COUNT(*) FROM (
+                    SELECT i.work_mbid, COALESCE(MAX(i.macro_type), 'Unknown') AS macro_type
                     FROM csi.dataset_items i
                     JOIN csi.audio_pool ap ON ap.recording_mbid = i.recording_mbid
                     WHERE i.dataset_name = %s AND ap.download_status = 'downloaded'
                     GROUP BY i.work_mbid
                     HAVING COUNT(*) >= %s
-                ) t;
+                ) t
+                GROUP BY macro_type;
                 """,
                 (args.dataset_name, args.recs_per_work),
             )
-            complete_now = cur.fetchone()[0]
+            counts = dict(cur.fetchall())
 
-        needed_works = args.num_works - complete_now
-        print(f"\n=== ROUND {round_idx}/{args.max_rounds} | Complete works: {complete_now}/{args.num_works} (need {needed_works}) ===")
-        if needed_works <= 0:
+        complete_classical = counts.get("Classical", 0)
+        complete_songs = counts.get("Song", 0)
+        needed_classical = max(0, target_classical - complete_classical)
+        needed_songs = max(0, target_songs - complete_songs)
+
+        print(
+            f"\n=== ROUND {round_idx}/{args.max_rounds} | "
+            f"Classical: {complete_classical}/{target_classical} | "
+            f"Song: {complete_songs}/{target_songs} ==="
+        )
+        if needed_classical == 0 and needed_songs == 0:
             break
 
+        # 1. Refill incomplete works already in this dataset
         with conn.cursor() as cur:
             cur.execute(
                 """
                 SELECT i.work_mbid::text,
+                       COALESCE(MAX(i.macro_type), 'Unknown') AS macro_type,
                        COUNT(*) FILTER (WHERE ap.download_status = 'downloaded') AS ok
                 FROM csi.dataset_items i
                 JOIN csi.audio_pool ap ON ap.recording_mbid = i.recording_mbid
@@ -747,20 +896,38 @@ def main() -> None:
                 (args.dataset_name, args.recs_per_work),
             )
             incomplete = cur.fetchall()
-        for work_id, ok_c in incomplete:
-            add_work_candidates(conn, args.dataset_name, work_id, batch_size=(args.recs_per_work - ok_c) + 4)
+        for work_id, mtype, ok_c in incomplete:
+            add_work_candidates(
+                conn,
+                args.dataset_name,
+                work_id,
+                batch_size=(args.recs_per_work - ok_c) + 4,
+                macro_type=mtype,
+            )
 
-        new_works = fetch_new_works(conn, args.dataset_name, min_versions=args.recs_per_work + 2, limit=needed_works)
-        for work_id in new_works:
-            add_work_candidates(conn, args.dataset_name, work_id, batch_size=args.recs_per_work + 4)
+        # 2. Pull new works per macro_type quota, prioritizing ones already in the pool
+        for mtype, needed in [("Classical", needed_classical), ("Song", needed_songs)]:
+            if needed <= 0:
+                continue
+            new_works = fetch_new_works(conn, args.dataset_name, args.recs_per_work + 2, needed, mtype)
+            for work_id in new_works:
+                add_work_candidates(
+                    conn,
+                    args.dataset_name,
+                    work_id,
+                    batch_size=args.recs_per_work + 4,
+                    macro_type=mtype,
+                )
 
         resolved = resolve_pending(conn, args.dataset_name, ytmusic)
-        ok, fail = download_pending(conn, args.dataset_name, pool_dir)
+        ok, fail = download_pending(conn, args.dataset_name, pool_dir, pass2_cooldown=args.pass2_cooldown)
         print(f"  [ROUND SUMMARY] resolved={resolved}, downloaded_ok={ok}, failed={fail}")
 
-    selected_total = select_exact_per_work(conn, args.dataset_name, args.recs_per_work)
+    selected_total = select_exact_balanced(
+        conn, args.dataset_name, target_classical, target_songs, args.recs_per_work
+    )
     print(f"\n[DONE] Selected {selected_total} recordings for '{args.dataset_name}' (surplus kept safely in pool).")
-    generate_reports(conn, args.dataset_name, args.num_works, args.recs_per_work, reports_dir)
+    generate_reports(conn, args.dataset_name, args.num_works, args.recs_per_work, args.classical_ratio, reports_dir)
 
 
 if __name__ == "__main__":

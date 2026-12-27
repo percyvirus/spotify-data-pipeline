@@ -1,0 +1,90 @@
+id: 08_build_csi_dataset
+namespace: spotify.csi
+description: >
+  Build balanced CSI audio datasets backed by the shared audio pool
+  and PostgreSQL (spotify_db).
+
+inputs:
+  - id: dataset_name
+    type: STRING
+    defaults: csi_bench_200x10
+    description: Unique dataset identifier (e.g. csi_bench_200x10)
+
+  - id: num_works
+    type: INT
+    defaults: 200
+    description: Target number of complete MusicBrainz works
+
+  - id: recs_per_work
+    type: INT
+    defaults: 10
+    description: Target downloaded recordings per work
+
+  - id: classical_ratio
+    type: FLOAT
+    defaults: 0.5
+    description: Fraction of Classical works (0.0 = 100% Songs, 1.0 = 100% Classical)
+
+  - id: max_rounds
+    type: INT
+    defaults: 4
+    description: Maximum replacement and retry rounds
+
+  - id: seed_from_legacy
+    type: BOOL
+    defaults: false
+    description: Import legacy downloaded pilot files into csi.audio_pool
+
+tasks:
+  - id: run_builder
+    type: io.kestra.plugin.scripts.shell.Commands
+    taskRunner:
+      type: io.kestra.plugin.core.runner.Process
+    env:
+      POSTGRES_HOST: localhost
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: spotify_db
+      POSTGRES_USER: root
+      POSTGRES_PASSWORD: "{{ secret('POSTGRES_PASSWORD') }}"
+    commands:
+      - |
+        set -euo pipefail
+        cd "$HOME/projects/spotify-data-pipeline"
+
+        # Load CSI paths from .env
+        set -a
+        source .env
+        set +a
+
+        SEED_FLAG=""
+        if [ "{{ inputs.seed_from_legacy }}" = "true" ]; then
+          SEED_FLAG="--seed-from-legacy"
+        fi
+
+        uv run --with psycopg2-binary --with ytmusicapi --with yt-dlp --with tqdm \
+          scripts/build_csi_dataset.py \
+          --dataset-name "{{ inputs.dataset_name }}" \
+          --num-works "{{ inputs.num_works }}" \
+          --recs-per-work "{{ inputs.recs_per_work }}" \
+          --classical-ratio "{{ inputs.classical_ratio }}" \
+          --max-rounds "{{ inputs.max_rounds }}" \
+          --pool-dir "$CSI_AUDIO_POOL_DIR" \
+          --datasets-dir "$CSI_DATASETS_DIR" \
+          $SEED_FLAG
+
+  - id: verify_outputs
+    type: io.kestra.plugin.scripts.shell.Commands
+    taskRunner:
+      type: io.kestra.plugin.core.runner.Process
+    commands:
+      - |
+        set -euo pipefail
+        cd "$HOME/projects/spotify-data-pipeline"
+        set -a
+        source .env
+        set +a
+
+        REPORT_DIR="$CSI_DATASETS_DIR/{{ inputs.dataset_name }}"
+        ls -lh "$REPORT_DIR"
+        echo "----- REPORT SUMMARY -----"
+        cat "$REPORT_DIR/report.md"

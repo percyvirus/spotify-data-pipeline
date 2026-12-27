@@ -1,3 +1,4 @@
+import argparse
 import glob
 import os
 import shutil
@@ -5,31 +6,53 @@ import shutil
 from pyspark.sql import SparkSession
 from pyspark.sql.functions import col
 
-# Configuration
-SOURCE_DATA_PATH = "/Volumes/PERCYVIRUS/DATASETS/metadata_datasets/spotify-metadata-by-annas-archive"
-DEV_DATA_PATH = "/Volumes/PERCYVIRUS/DATASETS/metadata_datasets/spotify-dev-dataset"
-POPULARITY_THRESHOLD = 30
 
-def create_directory_structure():
+def parse_args():
+    parser = argparse.ArgumentParser(description="Create a smaller Spotify dev dataset filtered by track popularity.")
+    parser.add_argument(
+        "--source",
+        default=os.getenv("SOURCE_DATA_PATH"),
+        help="Path to the full Spotify parquet dataset (or set SOURCE_DATA_PATH env var).",
+    )
+    parser.add_argument(
+        "--dest",
+        default=os.getenv("DEV_DATA_PATH", "./data/spotify-dev-dataset"),
+        help="Destination path for the dev dataset (or set DEV_DATA_PATH env var).",
+    )
+    parser.add_argument(
+        "--popularity",
+        type=int,
+        default=int(os.getenv("POPULARITY_THRESHOLD", "30")),
+        help="Minimum track popularity threshold (default: 30).",
+    )
+    args = parser.parse_args()
+    if not args.source:
+        parser.error("Missing --source argument or SOURCE_DATA_PATH environment variable.")
+    return args
+
+
+def create_directory_structure(dev_data_path):
     """Ensure the target directory exists and is clean."""
-    if os.path.exists(DEV_DATA_PATH):
-        print(f"Cleaning existing directory: {DEV_DATA_PATH}")
-        shutil.rmtree(DEV_DATA_PATH)
-    
-    os.makedirs(DEV_DATA_PATH)
-    os.makedirs(os.path.join(DEV_DATA_PATH, "spotify_clean_parquet"))
-    os.makedirs(os.path.join(DEV_DATA_PATH, "spotify_clean_playlists_parquet"))
-    os.makedirs(os.path.join(DEV_DATA_PATH, "spotify_clean_audio_features_parquet"))
-    os.makedirs(os.path.join(DEV_DATA_PATH, "spotify_clean_track_files_parquet"))
+    if os.path.exists(dev_data_path):
+        print(f"Cleaning existing directory: {dev_data_path}")
+        shutil.rmtree(dev_data_path)
+
+    os.makedirs(dev_data_path)
+    os.makedirs(os.path.join(dev_data_path, "spotify_clean_parquet"))
+    os.makedirs(os.path.join(dev_data_path, "spotify_clean_playlists_parquet"))
+    os.makedirs(os.path.join(dev_data_path, "spotify_clean_audio_features_parquet"))
+    os.makedirs(os.path.join(dev_data_path, "spotify_clean_track_files_parquet"))
     print("Created directory structure for Dev Dataset.")
 
-def copy_json_files():
+
+def copy_json_files(source_data_path, dev_data_path):
     """Copy small metadata JSON files directly."""
-    src = os.path.join(SOURCE_DATA_PATH, "spotify_artist_redirects.json")
-    dst = os.path.join(DEV_DATA_PATH, "spotify_artist_redirects.json")
+    src = os.path.join(source_data_path, "spotify_artist_redirects.json")
+    dst = os.path.join(dev_data_path, "spotify_artist_redirects.json")
     if os.path.exists(src):
         shutil.copy2(src, dst)
         print("Copied spotify_artist_redirects.json")
+
 
 def write_single_parquet(df, final_file_path):
     """
@@ -37,26 +60,32 @@ def write_single_parquet(df, final_file_path):
     It writes to a temp directory, moves the part-0000 file out, renames it, and cleans up.
     """
     temp_dir = final_file_path + "_temp"
-    
+
     # 1. Coalesce to 1 partition and write to temp directory
     df.coalesce(1).write.mode("overwrite").parquet(temp_dir)
-    
+
     # 2. Find the actual parquet part file inside the temp directory
     part_file = glob.glob(os.path.join(temp_dir, "part-*.parquet"))[0]
-    
+
     # 3. Move it to the final destination with the correct name
     if os.path.exists(final_file_path):
         os.remove(final_file_path)
     shutil.move(part_file, final_file_path)
-    
+
     # 4. Clean up the temporary Spark directory (_SUCCESS, .crc, etc.)
     shutil.rmtree(temp_dir)
     print(f"  -> Saved single file: {os.path.basename(final_file_path)}")
 
+
 def main():
-    print(f"Generating Dev Dataset (Popularity >= {POPULARITY_THRESHOLD})...")
-    create_directory_structure()
-    copy_json_files()
+    args = parse_args()
+    source_data_path = args.source
+    dev_data_path = args.dest
+    popularity_threshold = args.popularity
+
+    print(f"Generating Dev Dataset (Popularity >= {popularity_threshold})...")
+    create_directory_structure(dev_data_path)
+    copy_json_files(source_data_path, dev_data_path)
 
     # Initialize Spark
     spark = SparkSession.builder \
@@ -68,14 +97,14 @@ def main():
 
     spark.sparkContext.setLogLevel("WARN")
 
-    base_src = os.path.join(SOURCE_DATA_PATH, "spotify_clean_parquet")
-    base_dst = os.path.join(DEV_DATA_PATH, "spotify_clean_parquet")
+    base_src = os.path.join(source_data_path, "spotify_clean_parquet")
+    base_dst = os.path.join(dev_data_path, "spotify_clean_parquet")
 
     # --- 1. FILTER CORE ROOT (TRACKS) ---
-    print(f"Filtering tracks (popularity >= {POPULARITY_THRESHOLD})...")
+    print(f"Filtering tracks (popularity >= {popularity_threshold})...")
     df_all_tracks = spark.read.parquet(os.path.join(base_src, "tracks.parquet"))
-    df_dev_tracks = df_all_tracks.filter(col("popularity") >= POPULARITY_THRESHOLD).cache()
-    
+    df_dev_tracks = df_all_tracks.filter(col("popularity") >= popularity_threshold).cache()
+
     print(f"Found {df_dev_tracks.count()} popular tracks.")
     write_single_parquet(df_dev_tracks, os.path.join(base_dst, "tracks.parquet"))
 
@@ -128,17 +157,17 @@ def main():
     # --- 4. FILTER FACTS (AUDIO FEATURES & TRACK FILES) ---
     print("Filtering audio features and track files...")
     dev_track_string_ids = df_dev_tracks.select(col("id").alias("dev_string_id")).distinct()
-    
-    audio_src = os.path.join(SOURCE_DATA_PATH, "spotify_clean_audio_features_parquet", "track_audio_features.parquet")
-    audio_dst = os.path.join(DEV_DATA_PATH, "spotify_clean_audio_features_parquet", "track_audio_features.parquet")
+
+    audio_src = os.path.join(source_data_path, "spotify_clean_audio_features_parquet", "track_audio_features.parquet")
+    audio_dst = os.path.join(dev_data_path, "spotify_clean_audio_features_parquet", "track_audio_features.parquet")
     df_all_audio = spark.read.parquet(audio_src)
     write_single_parquet(
         df_all_audio.join(dev_track_string_ids, df_all_audio.track_id == dev_track_string_ids.dev_string_id, "inner").drop("dev_string_id"),
         audio_dst
     )
 
-    files_src = os.path.join(SOURCE_DATA_PATH, "spotify_clean_track_files_parquet", "track_files.parquet")
-    files_dst = os.path.join(DEV_DATA_PATH, "spotify_clean_track_files_parquet", "track_files.parquet")
+    files_src = os.path.join(source_data_path, "spotify_clean_track_files_parquet", "track_files.parquet")
+    files_dst = os.path.join(dev_data_path, "spotify_clean_track_files_parquet", "track_files.parquet")
     df_all_files = spark.read.parquet(files_src)
     write_single_parquet(
         df_all_files.join(dev_track_string_ids, df_all_files.track_id == dev_track_string_ids.dev_string_id, "inner").drop("dev_string_id"),
@@ -154,14 +183,14 @@ def main():
 
     # --- 6. PLAYLISTS (Sample 50000) ---
     print("Sampling Playlists...")
-    pl_src = os.path.join(SOURCE_DATA_PATH, "spotify_clean_playlists_parquet")
-    pl_dst = os.path.join(DEV_DATA_PATH, "spotify_clean_playlists_parquet")
-    
+    pl_src = os.path.join(source_data_path, "spotify_clean_playlists_parquet")
+    pl_dst = os.path.join(dev_data_path, "spotify_clean_playlists_parquet")
+
     df_dev_playlists = spark.read.parquet(os.path.join(pl_src, "playlists.parquet")).orderBy(col("followers_total").desc()).limit(50000)
     write_single_parquet(df_dev_playlists, os.path.join(pl_dst, "playlists.parquet"))
-    
+
     dev_playlist_rowids = df_dev_playlists.select(col("rowid").alias("dev_playlist_rowid")).distinct()
-    
+
     write_single_parquet(
         spark.read.parquet(os.path.join(pl_src, "playlist_tracks.parquet")).join(dev_playlist_rowids, col("playlist_rowid") == dev_playlist_rowids.dev_playlist_rowid, "inner").drop("dev_playlist_rowid"),
         os.path.join(pl_dst, "playlist_tracks.parquet")
@@ -174,6 +203,7 @@ def main():
 
     print("Dev Dataset creation complete!")
     spark.stop()
+
 
 if __name__ == "__main__":
     main()
